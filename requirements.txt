@@ -1,0 +1,10 @@
+--extra-index-url https://download.pytorch.org/whl/cu121
+torch==2.5.1+cu121
+transformers>=4.51,<5   # tokenizer at runtime; reference model in tests/bench only
+safetensors
+huggingface_hub
+fastapi
+uvicorn
+httpx
+numpy
+pytest

@@ -1,0 +1,80 @@
+import json
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+from fastapi.testclient import TestClient
+
+from engine.sampling import SamplingParams
+from engine.server import create_app
+
+URL = "/v1/chat/completions"
+
+
+def body(content="Count from 1 to 10.", **kw):
+    msgs = [{"role": "user", "content": content}]
+    return {"messages": msgs, "temperature": 0, "max_tokens": 40, **kw}
+
+
+@pytest.fixture(scope="module")
+def client(engine):
+    with TestClient(create_app(engine)) as c:
+        yield c
+
+
+def read_stream(client, req):
+    with client.stream("POST", URL, json={**req, "stream": True}) as r:
+        assert r.status_code == 200
+        data = [line[6:] for line in r.iter_lines() if line]
+    assert data[-1] == "[DONE]"
+    return [json.loads(d) for d in data[:-1]]
+
+
+def test_matches_engine_and_stream(client, engine):
+    ids = engine.encode_chat(body()["messages"])
+    expected = engine.tokenizer.decode(
+        list(engine.generate(ids, SamplingParams(max_tokens=40, temperature=0)))
+    )
+    r = client.post(URL, json=body()).json()
+    assert r["choices"][0]["message"]["content"] == expected
+    assert r["usage"]["prompt_tokens"] == len(ids)
+    chunks = read_stream(client, body())
+    assert "".join(c["choices"][0]["delta"].get("content", "") for c in chunks) == expected
+    assert chunks[-1]["choices"][0]["finish_reason"] == r["choices"][0]["finish_reason"]
+
+
+def test_concurrent_requests_do_not_mix(client):
+    prompts = [f"What is {n} plus {n}?" for n in range(6)]
+    alone = [client.post(URL, json=body(p)).json()["choices"] for p in prompts]
+    with ThreadPoolExecutor(6) as pool:
+        together = list(pool.map(lambda p: client.post(URL, json=body(p)).json()["choices"], prompts))
+    assert together == alone
+
+
+def test_finish_reasons(client):
+    r = client.post(URL, json=body("Say hi.", max_tokens=2)).json()
+    assert r["choices"][0]["finish_reason"] == "length"
+    assert r["usage"]["completion_tokens"] == 2
+    r = client.post(URL, json=body("Reply with only the word yes.", max_tokens=100)).json()
+    assert r["choices"][0]["finish_reason"] == "stop"
+
+
+@pytest.mark.parametrize("req,status", [
+    (body(max_tokens=99999), 400),
+    (body(max_tokens=0), 422),
+    (body(temperature=-1), 422),
+    (body(stop=["x"]), 422),  # unsupported, so refused rather than ignored
+    ({"messages": []}, 422),
+])
+def test_bad_requests(client, req, status):
+    assert client.post(URL, json=req).status_code == status
+
+
+def test_worker_survives_a_failure(client, engine, monkeypatch):
+    def boom(*a):
+        raise RuntimeError("boom")
+    with monkeypatch.context() as m:
+        m.setattr(engine, "generate", boom)
+        assert client.post(URL, json=body()).status_code == 500
+    assert client.get("/health").json()["status"] == "ok"
+    assert client.post(URL, json=body()).status_code == 200
