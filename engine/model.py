@@ -4,7 +4,7 @@ Module names mirror the Hugging Face checkpoint so weights load by name.
 Shapes: B batch, T new tokens, P cached tokens, H heads, D head dim.
 """
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch
@@ -40,35 +40,60 @@ class ModelConfig:
         return cls(**{k: raw[k] for k in cls.__dataclass_fields__})
 
 
-class KVCache:
-    """Preallocated keys/values: one row per sequence, `lens[row]` tokens cached in each."""
+BLOCK = 32  # tokens per cache block
 
-    def __init__(self, cfg: ModelConfig, rows: int, max_len: int, device, dtype):
-        shape = (cfg.num_hidden_layers, rows, cfg.num_key_value_heads, max_len, cfg.head_dim)
+
+@dataclass
+class CacheRow:
+    """One sequence's place in the cache: the blocks it owns, in order, and its length."""
+
+    blocks: list[int] = field(default_factory=list)
+    length: int = 0
+
+
+class KVCache:
+    """A pool of fixed-size blocks shared by all sequences.
+
+    Sequences take blocks as they grow, so memory follows actual length instead
+    of being reserved for the longest possible sequence.
+    """
+
+    def __init__(self, cfg: ModelConfig, tokens: int, device, dtype):
+        self.num_blocks = tokens // BLOCK
+        shape = (cfg.num_hidden_layers, self.num_blocks, BLOCK, cfg.num_key_value_heads, cfg.head_dim)
         self.k = torch.zeros(shape, device=device, dtype=dtype)
         self.v = torch.zeros(shape, device=device, dtype=dtype)
-        self.max_len = max_len
-        self.lens = [0] * rows  # values past a row's length are stale and never attended to
+        self.free = list(range(self.num_blocks))
 
-    def update(self, layer: int, row: int, positions: torch.Tensor, width: int, k, v):
-        """Store k, v [B, H, T, D] at `positions` [B, T] of rows row..row+B.
+    @staticmethod
+    def blocks_for(tokens: int) -> int:
+        return -(-tokens // BLOCK)
 
-        Returns the first `width` entries of those rows. `lens` advances in
-        Model.forward, once every layer has written.
+    def grow(self, row: CacheRow, length: int) -> bool:
+        """Give `row` room for `length` tokens. If blocks run out, change nothing."""
+        need = self.blocks_for(length) - len(row.blocks)
+        if need > len(self.free):
+            return False
+        for _ in range(need):
+            row.blocks.append(self.free.pop())
+        return True
+
+    def release(self, row: CacheRow) -> None:
+        self.free += row.blocks
+        row.blocks, row.length = [], 0
+
+    def update(self, layer: int, table, slots, width: int, k, v):
+        """Store k, v [B, H, T, D], then return the first `width` tokens of each row.
+
+        table [B, N] lists each row's blocks; slots [B, T] says where in the pool,
+        counted in tokens, each new token goes.
         """
-        B = k.shape[0]
-        index = torch.arange(B, device=k.device)[:, None]
-        ks, vs = self.k[layer, row : row + B], self.v[layer, row : row + B]
-        # Indexing [B,T] rows and positions around the head axis gives [B, T, H, D].
-        ks[index, :, positions] = k.transpose(1, 2)
-        vs[index, :, positions] = v.transpose(1, 2)
-        return ks[:, :, :width], vs[:, :, :width]
-
-    def move(self, src: int, dst: int) -> None:
-        n = self.lens[src]
-        self.k[:, dst, :, :n] = self.k[:, src, :, :n]
-        self.v[:, dst, :, :n] = self.v[:, src, :, :n]
-        self.lens[dst] = n
+        out = []
+        for pool, new in ((self.k[layer], k), (self.v[layer], v)):
+            pool.flatten(0, 1)[slots] = new.transpose(1, 2)
+            # Attention needs contiguous rows, so gather the blocks: [B, N, BLOCK, H, D].
+            out.append(pool[table].flatten(1, 2)[:, :width].transpose(1, 2))
+        return out
 
     @property
     def nbytes(self) -> int:
@@ -123,9 +148,17 @@ class Attention(nn.Module):
         if store is not None:
             k, v = store(self.layer, k, v)
         # Grouped-query attention: each KV head serves `repeats` query heads.
-        k = k.repeat_interleave(self.repeats, dim=1)
-        v = v.repeat_interleave(self.repeats, dim=1)
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=mask is None and T > 1)
+        if T == 1:
+            # Present those query heads as `repeats` positions of one head. They
+            # read the same keys and values, so nothing has to be copied. This
+            # matters: copying the whole cache every step dominates large batches.
+            q = q.reshape(B, -1, self.repeats, self.head_dim)
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+            out = out.reshape(B, -1, 1, self.head_dim)
+        else:
+            k = k.repeat_interleave(self.repeats, dim=1)
+            v = v.repeat_interleave(self.repeats, dim=1)
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=mask is None)
         return self.o_proj(out.transpose(1, 2).reshape(B, T, -1))
 
 
@@ -161,16 +194,17 @@ class Model(nn.Module):
         self.layers = nn.ModuleList(Block(cfg, i) for i in range(cfg.num_hidden_layers))
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
 
-    def forward(self, tokens, cache: KVCache | None = None, row: int = 0, last_only: bool = False):
+    def forward(self, tokens, cache: KVCache | None = None, rows: list[CacheRow] | None = None,
+                last_only: bool = False):
         """tokens [B, T] -> logits [B, T, vocab], or [B, 1, vocab] if last_only.
 
-        With a cache, the B sequences continue cache rows row..row+B, which may
-        each hold a different number of tokens.
+        With a cache, sequence i continues rows[i]. Rows may differ in length, and
+        must already own blocks for the new tokens (see KVCache.grow).
         """
         B, T = tokens.shape
-        past = cache.lens[row : row + B] if cache is not None else [0] * B
+        past = [r.length for r in rows] if cache is not None else [0] * B
         width = max(past) + T
-        limit = cache.max_len if cache is not None else self.cos.shape[0]
+        limit = self.cos.shape[0]
         if width > limit:
             raise ValueError(f"sequence of {width} tokens exceeds the limit of {limit}")
 
@@ -187,13 +221,19 @@ class Model(nn.Module):
 
         store = None
         if cache is not None:
-            store = lambda layer, k, v: cache.update(layer, row, positions, width, k, v)
+            n = cache.blocks_for(width)
+            # Shorter rows are padded with block 0; the mask hides whatever it holds.
+            table = [r.blocks[:n] + [0] * (n - len(r.blocks)) for r in rows]
+            table = torch.tensor(table, device=tokens.device)
+            slots = table.gather(1, positions // BLOCK) * BLOCK + positions % BLOCK
+            store = lambda layer, k, v: cache.update(layer, table, slots, width, k, v)
 
         x = self.embed_tokens(tokens)
         for block in self.layers:
             x = block(x, cos, sin, mask, store)
         if cache is not None:
-            cache.lens[row : row + B] = [n + T for n in past]
+            for r in rows:
+                r.length += T
         if last_only:
             x = x[:, -1:]
         return F.linear(self.norm(x), self.embed_tokens.weight)  # tied output head

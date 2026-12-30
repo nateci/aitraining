@@ -1,11 +1,16 @@
-"""Continuous batching: sequences join and leave the running batch at every step."""
+"""Continuous batching over a shared pool of cache blocks.
+
+Sequences join and leave the running batch at every step. When the pool runs dry,
+the newest one gives up its blocks and is recomputed later.
+"""
 import random
+from collections import deque
 from collections.abc import Iterator
 
 import torch
 from transformers import AutoTokenizer
 
-from .model import KVCache, load_model, resolve_model
+from .model import BLOCK, CacheRow, KVCache, load_model, resolve_model
 from .sampling import SamplingParams, sample
 
 DEFAULT_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
@@ -19,6 +24,7 @@ class Sequence:
         self.params = params
         self.rng = random.Random(params.seed)
         self.output: list[int] = []  # excludes EOS
+        self.row = CacheRow()
         self.finish_reason: str | None = None  # "stop" or "length" once finished
 
     def accept(self, token: int, eos_ids: set[int]) -> None:
@@ -33,12 +39,15 @@ class Sequence:
 class Engine:
     """Not thread-safe: one thread must make every call that touches the GPU.
 
-    `running[i]` always occupies cache row i, so the batch is a plain slice of
-    the cache with no gaps.
+    A driver loops over: next_admission() and start() for one waiting sequence,
+    then step() for all running ones.
     """
 
-    def __init__(self, model=DEFAULT_MODEL, max_len=4096, max_batch=16, device="cuda",
-                 dtype=torch.bfloat16):
+    def __init__(self, model=DEFAULT_MODEL, max_len=4096, max_batch=64, kv_tokens=65536,
+                 device="cuda", dtype=torch.bfloat16):
+        if kv_tokens // BLOCK < KVCache.blocks_for(max_len):
+            # Preemption relies on the oldest sequence always being able to finish.
+            raise ValueError(f"kv_tokens ({kv_tokens}) cannot hold one {max_len}-token sequence")
         path = resolve_model(model)
         self.name = model
         self.device = device
@@ -46,8 +55,10 @@ class Engine:
         self.max_batch = max_batch
         self.tokenizer = AutoTokenizer.from_pretrained(path)
         self.model = load_model(path, max_len, device, dtype)
-        self.cache = KVCache(self.model.cfg, max_batch, max_len, device, dtype)
-        self.running: list[Sequence] = []
+        self.cache = KVCache(self.model.cfg, kv_tokens, device, dtype)
+        self.waiting: deque[Sequence] = deque()
+        self.running: list[Sequence] = []  # oldest admission first
+        self.preemptions = 0
         self.eos_ids = {
             self.tokenizer.convert_tokens_to_ids(t) for t in ("<|im_end|>", "<|endoftext|>")
         }
@@ -67,48 +78,72 @@ class Engine:
                 f"exceeds the context limit of {self.max_len}"
             )
 
-    @property
-    def has_room(self) -> bool:
-        return len(self.running) < self.max_batch
-
     @torch.inference_mode()
-    def _forward(self, tokens: list[list[int]], row: int, seqs: list[Sequence]) -> None:
-        """Run new tokens for `seqs`, which hold cache rows from `row`, and sample."""
+    def _forward(self, tokens: list[list[int]], seqs: list[Sequence]) -> None:
+        """Run new tokens for `seqs` and sample the next token of each."""
         x = torch.tensor(tokens, device=self.device)
-        logits = self.model(x, self.cache, row, last_only=True)[:, -1]
+        logits = self.model(x, self.cache, [s.row for s in seqs], last_only=True)[:, -1]
         picks = sample(logits, [s.params for s in seqs], [s.rng.random() for s in seqs])
         for seq, token in zip(seqs, picks):
             seq.accept(token, self.eos_ids)
+            if seq.finish_reason:
+                self.cache.release(seq.row)
+
+    def next_admission(self) -> Sequence | None:
+        """The first waiting sequence, if it can start now. Order is never skipped."""
+        if not self.waiting or len(self.running) >= self.max_batch:
+            return None
+        seq = self.waiting[0]
+        need = self.cache.blocks_for(len(seq.prompt_ids) + len(seq.output))
+        # Leave a spare block per running sequence. Otherwise the newcomer would
+        # likely be preempted within a few steps and its prefill wasted.
+        if self.running and len(self.cache.free) < need + len(self.running):
+            return None
+        return seq
 
     def start(self, seq: Sequence) -> None:
-        """Prefill a prompt, produce its first token, and add it to the batch."""
+        """Prefill a sequence, produce its next token, and add it to the batch.
+
+        After a preemption this also recomputes the output so far.
+        """
+        if seq in self.waiting:
+            self.waiting.remove(seq)
         self.check(seq.prompt_ids, seq.params)
-        if not self.has_room:
-            raise RuntimeError("batch is full")
-        row = len(self.running)
-        self.cache.lens[row] = 0
-        self._forward([seq.prompt_ids], row, [seq])
+        tokens = seq.prompt_ids + seq.output
+        if not self.cache.grow(seq.row, len(tokens)):
+            raise RuntimeError("out of cache blocks")
+        try:
+            self._forward([tokens], [seq])
+        except Exception:
+            self.cache.release(seq.row)
+            raise
         if not seq.finish_reason:
             self.running.append(seq)
 
     def step(self) -> None:
         """Produce one token for every running sequence, then drop finished ones."""
-        batch = list(self.running)
-        if not batch:
+        # Oldest first, so the oldest always advances and the engine cannot stall.
+        for seq in list(self.running):
+            while seq in self.running and not self.cache.grow(seq.row, seq.row.length + 1):
+                self._preempt(self.running[-1])
+        if not self.running:
             return
-        self._forward([[s.output[-1]] for s in batch], 0, batch)
-        for seq in batch:
-            if seq.finish_reason:
-                self.remove(seq)
+        self._forward([[s.output[-1]] for s in self.running], self.running)
+        self.running = [s for s in self.running if not s.finish_reason]
 
-    @torch.inference_mode()
+    def _preempt(self, seq: Sequence) -> None:
+        self.running.remove(seq)
+        self.cache.release(seq.row)
+        self.waiting.appendleft(seq)
+        self.preemptions += 1
+
     def remove(self, seq: Sequence) -> None:
-        """Take a sequence out, moving the last row into its place."""
-        row, last = self.running.index(seq), len(self.running) - 1
-        if row != last:
-            self.cache.move(last, row)
-            self.running[row] = self.running[last]
-        self.running.pop()
+        """Drop a sequence that is waiting or running, for example when cancelled."""
+        if seq in self.running:
+            self.running.remove(seq)
+            self.cache.release(seq.row)
+        elif seq in self.waiting:
+            self.waiting.remove(seq)
 
     def generate(self, prompt_ids: list[int], p: SamplingParams) -> Iterator[int]:
         """Yield the tokens of a single request. For scripts and tests."""
@@ -121,8 +156,7 @@ class Engine:
                 self.step()
                 yield from seq.output[n:]
         finally:
-            if seq in self.running:
-                self.remove(seq)
+            self.remove(seq)
 
 
 class Detokenizer:

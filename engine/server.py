@@ -1,7 +1,7 @@
 """HTTP API: a subset of OpenAI's chat completions, with streaming.
 
-One worker thread owns the GPU. It admits requests from a queue, in order, into
-the running batch.
+One worker thread owns the GPU and drives the engine. Request handlers pass it
+jobs through a queue.
 """
 import argparse
 import asyncio
@@ -68,6 +68,8 @@ class Job:
         """Send whatever the last engine step produced."""
         now = time.perf_counter()
         seq = self.seq
+        if len(seq.output) == self.sent and not seq.finish_reason:
+            return  # waiting, or preempted
         text = "".join(self.detok.push(t) for t in seq.output[self.sent :])
         self.sent = len(seq.output)
         self.first = self.first or now
@@ -95,63 +97,67 @@ class Job:
 class Worker:
     def __init__(self, engine: Engine):
         self.engine = engine
-        self.waiting: queue.Queue[Job | None] = queue.Queue()  # None wakes it up to stop
-        self.active: list[Job] = []
+        self.inbox: queue.Queue[Job | None] = queue.Queue()  # None wakes it up to stop
+        self.jobs: dict[Sequence, Job] = {}  # waiting and running
         self.stopping = threading.Event()
         self.thread = threading.Thread(target=self._run, name="gpu-worker", daemon=True)
         self.thread.start()
 
     def stop(self) -> None:
         self.stopping.set()
-        self.waiting.put(None)
+        self.inbox.put(None)
         self.thread.join(timeout=10)
 
     def _run(self) -> None:
         while not self.stopping.is_set():
+            self._receive()
+            for job in [j for j in self.jobs.values() if j.cancelled.is_set()]:
+                self.engine.remove(job.seq)
+                del self.jobs[job.seq]
             # At most one prefill per step: a burst of arrivals then slows running
             # requests down instead of freezing them until every prompt is done.
-            if self.engine.has_room:
-                self._admit()
+            self._admit()
             self._step()
+            for job in list(self.jobs.values()):
+                job.publish()
+                if job.seq.finish_reason:
+                    del self.jobs[job.seq]
+
+    def _receive(self) -> None:
+        try:
+            while True:
+                job = self.inbox.get(block=not self.jobs)  # sleep only when idle
+                if job is None:
+                    return
+                self.jobs[job.seq] = job
+                self.engine.waiting.append(job.seq)
+        except queue.Empty:
+            pass
 
     def _admit(self) -> None:
-        try:
-            job = self.waiting.get(block=not self.active)  # sleep only when idle
-        except queue.Empty:
+        seq = self.engine.next_admission()
+        if seq is None:
             return
-        if job is None or job.cancelled.is_set():
-            return
-        job.started = time.perf_counter()
+        job = self.jobs[seq]
+        job.started = job.started or time.perf_counter()
         try:
-            self.engine.start(job.seq)
+            self.engine.start(seq)
         except Exception as e:  # only this request is affected
-            self._fail([job], e)
-            return
-        job.publish()
-        if not job.seq.finish_reason:
-            self.active.append(job)
+            self._fail([seq], e)
+        else:
+            job.publish()  # do not hold the first token back until the next step
 
     def _step(self) -> None:
-        for job in [j for j in self.active if j.cancelled.is_set()]:
-            self.engine.remove(job.seq)
-            self.active.remove(job)
-        if not self.active:
-            return
         try:
             self.engine.step()
-        except Exception as e:  # the whole batch shares the step, so all of it fails
-            self.engine.running.clear()
-            self._fail(self.active, e)
-            self.active = []
-            return
-        for job in self.active:
-            job.publish()
-        self.active = [j for j in self.active if not j.seq.finish_reason]
+        except Exception as e:  # the batch shares the step, so all of it fails
+            self._fail(list(self.engine.running), e)
 
-    def _fail(self, jobs: list[Job], e: Exception) -> None:
+    def _fail(self, seqs: list[Sequence], e: Exception) -> None:
         log.error("generation failed", exc_info=e)
-        for job in jobs:
-            job.emit("error", f"{type(e).__name__}: {e}")
+        for seq in seqs:
+            self.engine.remove(seq)
+            self.jobs.pop(seq).emit("error", f"{type(e).__name__}: {e}")
 
 
 def create_app(engine: Engine) -> FastAPI:
@@ -168,7 +174,16 @@ def create_app(engine: Engine) -> FastAPI:
         worker = app.state.worker
         if not worker.thread.is_alive():
             raise HTTPException(503, "GPU worker is not running")
-        return {"status": "ok", "model": engine.name, "running": len(worker.active), "queued": worker.waiting.qsize()}
+        cache = engine.cache
+        return {
+            "status": "ok",
+            "model": engine.name,
+            "running": len(engine.running),
+            "queued": len(engine.waiting) + worker.inbox.qsize(),
+            "kv_blocks_used": cache.num_blocks - len(cache.free),
+            "kv_blocks_total": cache.num_blocks,
+            "preemptions": engine.preemptions,
+        }
 
     @app.post("/v1/chat/completions")
     async def chat(req: ChatRequest):
@@ -182,7 +197,7 @@ def create_app(engine: Engine) -> FastAPI:
             raise HTTPException(400, str(e))
 
         job = Job(Sequence(prompt_ids, params), engine.tokenizer, asyncio.get_running_loop())
-        app.state.worker.waiting.put(job)
+        app.state.worker.inbox.put(job)
         base = {
             "id": f"chatcmpl-{uuid.uuid4().hex}",
             "created": int(time.time()),
@@ -235,11 +250,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default=DEFAULT_MODEL, help="Hugging Face id or local folder")
     ap.add_argument("--max-len", type=int, default=4096, help="prompt + output token limit")
-    ap.add_argument("--max-batch", type=int, default=16, help="requests generated at once")
+    ap.add_argument("--max-batch", type=int, default=64, help="most requests generated at once")
+    ap.add_argument("--kv-tokens", type=int, default=65536,
+                    help="size of the KV cache, in tokens shared by all requests")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     args = ap.parse_args()
-    engine = Engine(args.model, args.max_len, args.max_batch)
+    engine = Engine(args.model, args.max_len, args.max_batch, args.kv_tokens)
+    print(f"KV cache: {engine.cache.num_blocks} blocks, {engine.cache.nbytes / 1e9:.2f} GB")
     uvicorn.run(create_app(engine), host=args.host, port=args.port)
 
 

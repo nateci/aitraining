@@ -8,7 +8,7 @@ and weight download, and in tests as the reference to match.
 ## Status
 
 - [x] **Stage 1: correct engine.** KV-cached decoding, sampling, streaming HTTP API
-- [ ] **Stage 2: optimizations.** Continuous batching is done; memory-aware scheduler and prefix reuse are next
+- [ ] **Stage 2: optimizations.** Continuous batching and memory-aware scheduling are done; prefix reuse is next
 - [ ] **Stage 3: benchmarks and deployment.** Load tests, metrics, Docker, public report
 
 ## Run it
@@ -30,24 +30,37 @@ The endpoint is a subset of OpenAI's chat completions: `messages`, `stream`,
 `max_tokens`, `temperature`, `top_p`, `top_k`, `seed`, plus `ignore_eos` for
 benchmarks. Unsupported options are rejected with a 422. Responses include
 `timings` (queue time, time to first token, total). `GET /health` reports status
-and how many requests are running and queued. There is no authentication, so it listens on localhost only
+how many requests are running and queued, cache use, and preemptions. There is no authentication, so it listens on localhost only
 by default.
 
 ## How it works
 
 | File | Contents |
 |---|---|
-| `engine/model.py` | Transformer, rotary embeddings, preallocated multi-row KV cache, weight loading |
+| `engine/model.py` | Transformer, rotary embeddings, block-based KV cache, weight loading |
 | `engine/sampling.py` | Greedy, temperature, top-k, top-p |
-| `engine/engine.py` | Continuous batching, streaming detokenizer |
+| `engine/engine.py` | Continuous batching, scheduling, streaming detokenizer |
 | `engine/server.py` | HTTP API and the worker thread that owns the GPU |
 
-Up to `--max-batch` requests (default 16) generate together. Each pass of the
-worker loop admits at most one waiting request, by prefilling its prompt, then
-decodes one token for every running request. Running requests always occupy cache
-rows 0 to n-1: when one finishes, the last row moves into its place, so no GPU
-work goes to empty rows. Rows of different lengths share a batch through an
-attention mask.
+**Batching.** Up to `--max-batch` requests (default 64) generate together. Each
+pass of the worker loop admits at most one waiting request, by prefilling its
+prompt, then decodes one token for every running request. Requests of different
+lengths share a batch through an attention mask.
+
+**Memory.** The KV cache is one pool of 32-token blocks, `--kv-tokens` in total
+(default 65,536, or 0.8 GB for the 0.5B model). A request takes a block only when
+it needs one, so memory follows actual length, not the longest possible request.
+
+- *Admission:* the first request in line starts when its prompt fits with one spare
+  block left for each running request. Nobody skips the queue.
+- *Preemption:* if the pool still runs out, the newest request gives up its blocks
+  and returns to the front of the queue. Its cache is recomputed later and its
+  random stream is kept, so its output does not change. The oldest request always
+  advances, so the engine cannot stall.
+
+PyTorch's attention needs contiguous rows, so each step gathers the blocks of all
+running requests. Decode steps avoid the further copy that grouped-query attention
+usually costs by letting query heads share one key/value head directly.
 
 ## Tests
 
@@ -57,9 +70,35 @@ attention mask.
 
 These compare logits and 100-token greedy output with Hugging Face in float32,
 check cached decoding against a full forward pass, and exercise the HTTP API.
-Batched requests with mixed lengths and sampling settings must produce exactly
-what each produces alone. That guarantee is tested in float32; in bf16, which the
+Batched and preempted requests with mixed lengths and sampling settings must
+produce exactly what each produces alone. That guarantee is tested in float32; in bf16, which the
 server uses, rounding can occasionally change a near-tied choice.
+
+## Stage 2: memory-aware scheduling
+
+Same load test as the next section. "Fixed rows" is the previous version, which
+reserves the maximum length for every slot. Both versions get the same amount of
+cache memory. The first two groups were run twice, in opposite order, and show both
+runs; the rest are single runs.
+
+| Cache (tokens) | Clients | Version | Output tok/s | TTFT p50 (s) | Latency p50 (s) |
+|---:|---:|---|---:|---:|---:|
+| 65,536 | 16 | fixed rows (16 slots of 4096) | 346, 330 | 0.08, 0.07 | 3.0, 3.1 |
+| | | blocks | 322, 353 | 0.07, 0.07 | 3.2, 2.9 |
+| 65,536 | 64 | fixed rows (16 slots of 4096) | 404, 359 | 8.8, 10.0 | 11.3, 12.7 |
+| | | blocks | **782, 844** | 0.3, 0.3 | 5.6, 5.2 |
+| 8,192 | 16 | fixed rows (4 slots of 2048) | 104 | 8.3 | 10.9 |
+| | | blocks | **311** | 0.08 | 3.4 |
+| 8,192 | 64 | blocks | 467 | 6.7 | 9.5 |
+
+At 16 clients both versions fit everyone, and the difference is noise. The gain
+comes from fitting more requests in the same memory, so it depends on requests being
+shorter than the maximum length. With 64 running, each request streams more slowly:
+about 60 ms per token instead of 40 ms.
+
+None of these runs needed a preemption. That path is covered by the tests and by a
+separate server check with short prompts and long outputs; its cost under load has
+not been measured.
 
 ## Stage 2: continuous batching
 

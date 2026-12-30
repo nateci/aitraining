@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from engine.engine import Detokenizer
-from engine.model import KVCache
+from engine.model import CacheRow, KVCache
 from engine.sampling import SamplingParams, sample
 
 PROMPTS = [
@@ -45,8 +45,12 @@ def test_greedy_tokens_match_hf(engine, hf, prompt):
 @torch.inference_mode()
 def test_cache_matches_full_forward(engine, chunks):
     x = torch.tensor([ids_for(engine, PROMPTS[-1])[:40]], device="cuda")
-    cache = KVCache(engine.model.cfg, 1, 40, "cuda", torch.float32)
-    parts = [engine.model(c, cache) for c in x.split(chunks, dim=1)]
+    cache, row = KVCache(engine.model.cfg, 128, "cuda", torch.float32), CacheRow()
+    cache.grow(CacheRow(), 1)  # another owner, so this row does not start at the pool's end
+    parts = []
+    for chunk in x.split(chunks, dim=1):
+        assert cache.grow(row, row.length + chunk.shape[1])
+        parts.append(engine.model(chunk, cache, [row]))
     torch.testing.assert_close(torch.cat(parts, 1), engine.model(x), atol=2e-3, rtol=1e-3)
 
 

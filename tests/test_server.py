@@ -58,11 +58,12 @@ def test_cancelled_request_leaves_the_batch(client, engine):
     loop = asyncio.new_event_loop()
     seq = Sequence(engine.encode_chat(body()["messages"]), SamplingParams(1500, 0, ignore_eos=True))
     job = Job(seq, engine.tokenizer, loop)
-    worker.waiting.put(job)
-    wait_for(lambda: worker.active == [job] and len(seq.output) > 3)
+    worker.inbox.put(job)
+    wait_for(lambda: engine.running == [seq] and len(seq.output) > 3)
     job.cancelled.set()
-    wait_for(lambda: not worker.active)
+    wait_for(lambda: not worker.jobs)
     assert engine.running == [] and not seq.finish_reason
+    assert len(engine.cache.free) == engine.cache.num_blocks
     loop.close()
 
 

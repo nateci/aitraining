@@ -1,7 +1,9 @@
-"""Batching must not change what any request generates."""
+"""Batching and preemption must not change what any request generates."""
 import pytest
+import torch
 
 from engine.engine import Sequence
+from engine.model import BLOCK, KVCache
 from engine.sampling import SamplingParams
 
 GREEDY = dict(temperature=0, ignore_eos=True)
@@ -30,19 +32,54 @@ def alone(engine, requests):
     return [list(engine.generate(ids, p)) for ids, p in requests]
 
 
+def run(engine, seqs, steps_between_arrivals=0):
+    """Drive the engine like the server does, checking block accounting throughout."""
+    arrivals = list(seqs)
+    steps = 0
+    while arrivals or engine.waiting or engine.running:
+        while arrivals and steps >= steps_between_arrivals * (len(seqs) - len(arrivals)):
+            engine.waiting.append(arrivals.pop(0))
+        if seq := engine.next_admission():
+            engine.start(seq)
+        engine.step()
+        steps += 1
+        held = [b for s in engine.running for b in s.row.blocks]
+        assert sorted(held + engine.cache.free) == list(range(engine.cache.num_blocks))
+        assert steps < 5000, "engine is stuck"
+
+
 @pytest.mark.parametrize("steps_between_arrivals", [0, 1, 4])
 def test_batched_output_equals_alone(engine, requests, alone, steps_between_arrivals):
     seqs = [Sequence(*r) for r in requests]
-    for seq in seqs:
-        while not engine.has_room:
-            engine.step()
-        engine.start(seq)
-        for _ in range(steps_between_arrivals):
-            engine.step()
-    while engine.running:
-        engine.step()
+    run(engine, seqs, steps_between_arrivals)
     assert [s.output for s in seqs] == alone
     assert seqs[6].finish_reason == "stop" and seqs[0].finish_reason == "length"
+
+
+@pytest.fixture(scope="module")
+def growing(engine):
+    """Short prompts that all grow to 4-5 blocks, with what each produces alone."""
+    requests = []
+    for i, city in enumerate(["Paris", "Rome", "Cairo", "Lima", "Oslo", "Seoul"]):
+        ids = engine.encode_chat([{"role": "user", "content": f"Tell me about {city}."}])
+        p = SamplingParams(100, temperature=i % 2, top_p=0.95, top_k=50, seed=i, ignore_eos=True)
+        assert KVCache.blocks_for(len(ids) + p.max_tokens) <= 5
+        requests.append((ids, p))
+    return requests, [list(engine.generate(*r)) for r in requests]
+
+
+@pytest.mark.parametrize("blocks", [5, 7, 12])
+def test_preemption_does_not_change_output(engine, growing, monkeypatch, blocks):
+    # Everyone is admitted early, then memory runs out. The smallest pool holds
+    # exactly one finished sequence.
+    requests, alone = growing
+    small = KVCache(engine.model.cfg, blocks * BLOCK, "cuda", torch.float32)
+    monkeypatch.setattr(engine, "cache", small)
+    monkeypatch.setattr(engine, "preemptions", 0)
+    seqs = [Sequence(*r) for r in requests]
+    run(engine, seqs)
+    assert engine.preemptions > 0  # otherwise this tests nothing
+    assert [s.output for s in seqs] == alone
 
 
 def test_removal_does_not_disturb_others(engine, requests, alone):
@@ -51,18 +88,25 @@ def test_removal_does_not_disturb_others(engine, requests, alone):
         engine.start(seq)
     for _ in range(3):
         engine.step()
-    engine.remove(seqs[0])  # the last row moves into row 0
+    engine.remove(seqs[0])
     while engine.running:
         engine.step()
     assert [s.output for s in seqs[1:]] == alone[1:4]
 
 
-def test_full_batch_is_refused(engine, requests):
-    seqs = [Sequence(requests[0][0], requests[0][1]) for _ in range(engine.max_batch)]
-    for seq in seqs:
+def test_admission_limits(engine, requests):
+    seqs = [Sequence(*requests[0]) for _ in range(engine.max_batch + 1)]
+    engine.waiting.extend(seqs)
+    for seq in seqs[:-1]:
+        assert engine.next_admission() is seq
         engine.start(seq)
-    with pytest.raises(RuntimeError, match="full"):
-        engine.start(Sequence(*requests[0]))
+    assert engine.next_admission() is None  # batch is full
+    engine.remove(seqs[0])
+    assert engine.next_admission() is seqs[-1]
+    taken, engine.cache.free = engine.cache.free, []
+    assert engine.next_admission() is None  # no memory
+    engine.cache.free = taken
     for seq in seqs:
         engine.remove(seq)
+    assert len(engine.cache.free) == engine.cache.num_blocks and not engine.waiting
     assert engine.running == []
