@@ -9,9 +9,21 @@ and weight download, and in tests as the reference to match.
 
 - [x] **Stage 1: correct engine.** KV-cached decoding, sampling, streaming HTTP API
 - [x] **Stage 2: optimizations.** Continuous batching, memory-aware scheduling, prefix reuse
-- [ ] **Stage 3: benchmarks and deployment.** Load tests, metrics, Docker, public report
+- [ ] **Stage 3: benchmarks and deployment.** Load tests, metrics and Docker are done; the final report is next
 
-## Run it
+## Run it with Docker
+
+Needs an NVIDIA GPU, and on Windows Docker Desktop with WSL 2.
+
+```
+docker compose up --wait
+```
+
+This builds the image (about 5.5 GB, mostly PyTorch and CUDA), downloads the model
+into a volume on first start, and returns once the server is healthy on
+`http://127.0.0.1:8000`. Server options go under `command` in `compose.yaml`.
+
+## Run it with Python
 
 ```
 python -m venv .venv
@@ -19,7 +31,7 @@ python -m venv .venv
 .venv\Scripts\python -m engine.server
 ```
 
-The first run downloads about 1 GB of weights. For the larger model, add
+This needs Python 3.12. The first run downloads about 1 GB of weights. For the larger model, add
 `--model Qwen/Qwen2.5-1.5B-Instruct`.
 
 ```
@@ -33,6 +45,20 @@ benchmarks. Unsupported options are rejected with a 422. Responses include
 how many requests are running and queued, cache use, and preemptions. There is no authentication, so it listens on localhost only
 by default.
 
+## Metrics
+
+`GET /metrics` serves Prometheus metrics:
+
+| Metric | Meaning |
+|---|---|
+| `engine_requests_total{outcome}` | Finished requests: `stop`, `length`, `cancelled`, `error` |
+| `engine_output_tokens_total`, `engine_prompt_tokens_total` | Tokens generated and received; use `rate()` for throughput |
+| `engine_cached_prompt_tokens_total` | Prompt tokens served from the prefix cache |
+| `engine_queue_seconds`, `engine_ttft_seconds`, `engine_time_per_output_token_seconds`, `engine_request_seconds` | Latency histograms |
+| `engine_running_requests`, `engine_queued_requests` | Current load |
+| `engine_kv_blocks_total`, `engine_kv_blocks_used`, `engine_kv_blocks_idle` | Cache memory |
+| `engine_preemptions_total` | Requests paused because the cache was full |
+
 ## How it works
 
 | File | Contents |
@@ -41,6 +67,7 @@ by default.
 | `engine/sampling.py` | Greedy, temperature, top-k, top-p |
 | `engine/engine.py` | Continuous batching, scheduling, streaming detokenizer |
 | `engine/server.py` | HTTP API and the worker thread that owns the GPU |
+| `engine/metrics.py` | Prometheus metrics |
 
 **Batching.** Up to `--max-batch` requests (default 64) generate together. Each
 pass of the worker loop admits at most one waiting request, by prefilling its
@@ -74,6 +101,7 @@ usually costs by letting query heads share one key/value head directly.
 ## Tests
 
 ```
+.venv\Scripts\python -m pip install -r requirements-dev.txt
 .venv\Scripts\python -m pytest
 ```
 

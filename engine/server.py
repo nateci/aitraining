@@ -16,10 +16,12 @@ from typing import Literal
 
 import uvicorn
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
+from prometheus_client import CONTENT_TYPE_LATEST
 from pydantic import BaseModel, ConfigDict, Field
 
 from .engine import DEFAULT_MODEL, Detokenizer, Engine, Sequence
+from .metrics import Metrics
 from .sampling import SamplingParams
 
 log = logging.getLogger("engine")
@@ -64,20 +66,24 @@ class Job:
         except RuntimeError:  # loop closed: the server is shutting down
             self.cancelled.set()
 
-    def publish(self) -> None:
+    def publish(self, metrics: Metrics) -> None:
         """Send whatever the last engine step produced."""
         now = time.perf_counter()
         seq = self.seq
         if len(seq.output) == self.sent and not seq.finish_reason:
             return  # waiting, or preempted
         text = "".join(self.detok.push(t) for t in seq.output[self.sent :])
+        metrics.output_tokens.inc(len(seq.output) - self.sent)
         self.sent = len(seq.output)
-        self.first = self.first or now
+        if self.first is None:
+            self.first = now
+            metrics.ttft.observe(now - self.submitted)
         if seq.finish_reason:
             text += self.detok.flush()
         if text:
             self.emit("text", text)
         if seq.finish_reason:
+            metrics.finished(self, now)
             prompt, completion = len(seq.prompt_ids), len(seq.output)
             self.emit("done", {
                 "finish_reason": seq.finish_reason,
@@ -100,9 +106,13 @@ class Worker:
         self.engine = engine
         self.inbox: queue.Queue[Job | None] = queue.Queue()  # None wakes it up to stop
         self.jobs: dict[Sequence, Job] = {}  # waiting and running
+        self.metrics = Metrics(engine, self.queued)
         self.stopping = threading.Event()
         self.thread = threading.Thread(target=self._run, name="gpu-worker", daemon=True)
         self.thread.start()
+
+    def queued(self) -> int:
+        return len(self.engine.waiting) + self.inbox.qsize()
 
     def stop(self) -> None:
         self.stopping.set()
@@ -122,14 +132,19 @@ class Worker:
         for job in [j for j in self.jobs.values() if j.cancelled.is_set()]:
             self.engine.remove(job.seq)
             del self.jobs[job.seq]
+            self.metrics.requests.labels("cancelled").inc()
         # At most one prefill per step: a burst of arrivals then slows running
         # requests down instead of freezing them until every prompt is done.
         self._admit()
         self._step()
+        self.metrics.count_preemptions(self.engine.preemptions)
         for job in list(self.jobs.values()):
-            job.publish()
-            if job.seq.finish_reason:
-                del self.jobs[job.seq]
+            self._publish(job)
+
+    def _publish(self, job: Job) -> None:
+        job.publish(self.metrics)
+        if job.seq.finish_reason:
+            del self.jobs[job.seq]
 
     def _receive(self) -> None:
         try:
@@ -147,13 +162,17 @@ class Worker:
         if seq is None:
             return
         job = self.jobs[seq]
-        job.started = job.started or time.perf_counter()
+        first_start = job.started is None  # not a restart after a preemption
+        if first_start:
+            job.started = time.perf_counter()
         try:
             self.engine.start(seq)
         except Exception as e:  # only this request is affected
             self._fail([seq], e)
         else:
-            job.publish()  # do not hold the first token back until the next step
+            if first_start:
+                self.metrics.started(job)
+            self._publish(job)  # do not hold the first token back until the next step
 
     def _step(self) -> None:
         try:
@@ -166,6 +185,7 @@ class Worker:
         for seq in seqs:
             self.engine.remove(seq)
             self.jobs.pop(seq).emit("error", f"{type(e).__name__}: {e}")
+            self.metrics.requests.labels("error").inc()
 
 
 def create_app(engine: Engine) -> FastAPI:
@@ -187,12 +207,16 @@ def create_app(engine: Engine) -> FastAPI:
             "status": "ok",
             "model": engine.name,
             "running": len(engine.running),
-            "queued": len(engine.waiting) + worker.inbox.qsize(),
+            "queued": worker.queued(),
             "kv_blocks_used": cache.num_blocks - cache.available,
             "kv_blocks_idle": len(cache.idle),
             "kv_blocks_total": cache.num_blocks,
             "preemptions": engine.preemptions,
         }
+
+    @app.get("/metrics")
+    def metrics():
+        return Response(app.state.worker.metrics.render(), media_type=CONTENT_TYPE_LATEST)
 
     @app.post("/v1/chat/completions")
     async def chat(req: ChatRequest):

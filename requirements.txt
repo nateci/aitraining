@@ -1,10 +1,10 @@
+# Runtime. Exact versions, so results can be reproduced.
 --extra-index-url https://download.pytorch.org/whl/cu121
 torch==2.5.1+cu121
-transformers>=4.51,<5   # tokenizer at runtime; reference model in tests/bench only
-safetensors
-huggingface_hub
-fastapi
-uvicorn
-httpx
-numpy
-pytest
+transformers==4.57.6  # tokenizer only; also the reference model in tests and benchmarks
+huggingface_hub==0.36.2
+safetensors==0.8.0
+numpy==1.26.3
+fastapi==0.170.7
+uvicorn==0.58.0
+prometheus-client==0.27.0

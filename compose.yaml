@@ -1,0 +1,20 @@
+services:
+  engine:
+    build: .
+    image: inference-engine
+    # Extra server options go here, for example: ["--kv-tokens", "32768"]
+    command: []
+    ports:
+      - "127.0.0.1:8000:8000"  # this machine only: the API has no authentication
+    volumes:
+      - models:/models
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+volumes:
+  models:
