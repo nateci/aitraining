@@ -1,3 +1,4 @@
+import asyncio
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -6,7 +7,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from engine.sampling import SamplingParams
-from engine.server import create_app
+from engine.engine import Sequence
+from engine.server import Job, create_app
 
 URL = "/v1/chat/completions"
 
@@ -51,6 +53,26 @@ def test_concurrent_requests_do_not_mix(client):
     assert together == alone
 
 
+def test_cancelled_request_leaves_the_batch(client, engine):
+    worker = client.app.state.worker
+    loop = asyncio.new_event_loop()
+    seq = Sequence(engine.encode_chat(body()["messages"]), SamplingParams(1500, 0, ignore_eos=True))
+    job = Job(seq, engine.tokenizer, loop)
+    worker.waiting.put(job)
+    wait_for(lambda: worker.active == [job] and len(seq.output) > 3)
+    job.cancelled.set()
+    wait_for(lambda: not worker.active)
+    assert engine.running == [] and not seq.finish_reason
+    loop.close()
+
+
+def wait_for(condition, timeout=20):
+    deadline = time.time() + timeout
+    while not condition():
+        assert time.time() < deadline, "timed out"
+        time.sleep(0.01)
+
+
 def test_finish_reasons(client):
     r = client.post(URL, json=body("Say hi.", max_tokens=2)).json()
     assert r["choices"][0]["finish_reason"] == "length"
@@ -73,8 +95,9 @@ def test_bad_requests(client, req, status):
 def test_worker_survives_a_failure(client, engine, monkeypatch):
     def boom(*a):
         raise RuntimeError("boom")
-    with monkeypatch.context() as m:
-        m.setattr(engine, "generate", boom)
-        assert client.post(URL, json=body()).status_code == 500
+    for method in ("start", "step"):
+        with monkeypatch.context() as m:
+            m.setattr(engine, method, boom)
+            assert client.post(URL, json=body()).status_code == 500
     assert client.get("/health").json()["status"] == "ok"
     assert client.post(URL, json=body()).status_code == 200

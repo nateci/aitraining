@@ -1,4 +1,6 @@
 """Correctness against Hugging Face, and of the KV cache against no cache."""
+import random
+
 import pytest
 import torch
 
@@ -68,10 +70,10 @@ def test_context_limit(engine):
 
 
 def draws(probs, n=4000, **kw):
-    rng = torch.Generator().manual_seed(0)
-    logits = torch.tensor(probs).log()
+    rng = random.Random(0)
     p = SamplingParams(**{"temperature": 1.0, "top_p": 1.0, "top_k": 0, **kw})
-    out = torch.tensor([sample(logits, p, rng) for _ in range(n)])
+    logits = torch.tensor(probs).log().expand(n, -1)
+    out = torch.tensor(sample(logits, [p] * n, [rng.random() for _ in range(n)]))
     return (torch.bincount(out, minlength=len(probs)) / n).tolist()
 
 
@@ -82,6 +84,14 @@ def test_sampling_distribution():
     assert draws(probs, top_p=0.7) == pytest.approx([0, 2 / 3, 0, 1 / 3], abs=0.03)
     assert draws(probs, top_p=0.01) == [0, 1, 0, 0]
     assert draws(probs, temperature=0) == [0, 1, 0, 0]
+
+
+def test_mixed_params_in_one_batch():
+    logits = torch.tensor([0.1, 0.5, 0.15, 0.25]).log().expand(4, -1)
+    params = [SamplingParams(temperature=0), SamplingParams(temperature=1, top_p=1, top_k=0),
+              SamplingParams(temperature=1, top_p=1, top_k=2), SamplingParams(temperature=1, top_p=0.01)]
+    alone = [sample(logits[:1], [p], [0.99])[0] for p in params]
+    assert sample(logits, params, [0.99] * 4) == alone == [1, 0, 3, 1]
 
 
 def test_detokenizer_multibyte(engine):

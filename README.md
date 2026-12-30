@@ -8,7 +8,7 @@ and weight download, and in tests as the reference to match.
 ## Status
 
 - [x] **Stage 1: correct engine.** KV-cached decoding, sampling, streaming HTTP API
-- [ ] **Stage 2: optimizations.** Continuous batching, memory-aware scheduler, prefix reuse
+- [ ] **Stage 2: optimizations.** Continuous batching is done; memory-aware scheduler and prefix reuse are next
 - [ ] **Stage 3: benchmarks and deployment.** Load tests, metrics, Docker, public report
 
 ## Run it
@@ -30,19 +30,24 @@ The endpoint is a subset of OpenAI's chat completions: `messages`, `stream`,
 `max_tokens`, `temperature`, `top_p`, `top_k`, `seed`, plus `ignore_eos` for
 benchmarks. Unsupported options are rejected with a 422. Responses include
 `timings` (queue time, time to first token, total). `GET /health` reports status
-and queue length. There is no authentication, so it listens on localhost only
+and how many requests are running and queued. There is no authentication, so it listens on localhost only
 by default.
 
 ## How it works
 
 | File | Contents |
 |---|---|
-| `engine/model.py` | Transformer, rotary embeddings, preallocated KV cache, weight loading |
+| `engine/model.py` | Transformer, rotary embeddings, preallocated multi-row KV cache, weight loading |
 | `engine/sampling.py` | Greedy, temperature, top-k, top-p |
-| `engine/engine.py` | Prefill and decode loop, streaming detokenizer |
+| `engine/engine.py` | Continuous batching, streaming detokenizer |
 | `engine/server.py` | HTTP API and the worker thread that owns the GPU |
 
-Requests queue and run one at a time. That is the baseline Stage 2 will improve.
+Up to `--max-batch` requests (default 16) generate together. Each pass of the
+worker loop admits at most one waiting request, by prefilling its prompt, then
+decodes one token for every running request. Running requests always occupy cache
+rows 0 to n-1: when one finishes, the last row moves into its place, so no GPU
+work goes to empty rows. Rows of different lengths share a batch through an
+attention mask.
 
 ## Tests
 
@@ -52,6 +57,33 @@ Requests queue and run one at a time. That is the baseline Stage 2 will improve.
 
 These compare logits and 100-token greedy output with Hugging Face in float32,
 check cached decoding against a full forward pass, and exercise the HTTP API.
+Batched requests with mixed lengths and sampling settings must produce exactly
+what each produces alone. That guarantee is tested in float32; in bf16, which the
+server uses, rounding can occasionally change a near-tied choice.
+
+## Stage 2: continuous batching
+
+Load test over HTTP with C clients, each sending its next request when the last
+one finishes. Prompts are 20-500 random words, outputs 32-128 tokens, and both
+servers get the same requests. Same hardware and model as the Stage 1 baseline.
+
+| Clients | Server | Output tok/s | TTFT p50 / p95 (s) | Time per token p50 (ms) | Latency p50 (s) |
+|---:|---|---:|---:|---:|---:|
+| 1 | one at a time | 44.1 | 0.03 / 0.04 | 21 | 1.9 |
+| | batching | 38.0 | 0.03 / 0.04 | 26 | 2.1 |
+| 4 | one at a time | 45.5 | 5.30 / 6.60 | 22 | 6.9 |
+| | batching | 101.2 | 0.07 / 0.17 | 36 | 3.0 |
+| 16 | one at a time | 38.2 | 29.2 / 34.9 | 26 | 31.3 |
+| | batching | **331.1** | 0.08 / 0.83 | 38 | 3.0 |
+
+At 16 clients batching gives 8.7x the throughput. The cost is that each request
+streams more slowly: about 38 ms per token instead of 26 ms.
+
+Each level is one run of 24-48 requests, so p95 values are rough. Speeds on this
+laptop also drift by 20% or more as it heats up. The single-client difference is
+within that: alternating the two versions three times gave overlapping ranges
+(26-40 tok/s before, 25-37 after). Reproduce with `python -m bench.load` against
+a running server.
 
 ## Stage 1 baseline
 

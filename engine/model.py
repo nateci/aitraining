@@ -41,27 +41,34 @@ class ModelConfig:
 
 
 class KVCache:
-    """Preallocated keys/values for every layer. `pos` is how many tokens are cached."""
+    """Preallocated keys/values: one row per sequence, `lens[row]` tokens cached in each."""
 
-    def __init__(self, cfg: ModelConfig, batch: int, max_len: int, device, dtype):
-        shape = (cfg.num_hidden_layers, batch, cfg.num_key_value_heads, max_len, cfg.head_dim)
+    def __init__(self, cfg: ModelConfig, rows: int, max_len: int, device, dtype):
+        shape = (cfg.num_hidden_layers, rows, cfg.num_key_value_heads, max_len, cfg.head_dim)
         self.k = torch.zeros(shape, device=device, dtype=dtype)
         self.v = torch.zeros(shape, device=device, dtype=dtype)
         self.max_len = max_len
-        self.pos = 0
+        self.lens = [0] * rows  # values past a row's length are stale and never attended to
 
-    def reset(self) -> None:
-        self.pos = 0  # stale values past `pos` are never read
+    def update(self, layer: int, row: int, positions: torch.Tensor, width: int, k, v):
+        """Store k, v [B, H, T, D] at `positions` [B, T] of rows row..row+B.
 
-    def update(self, layer: int, k: torch.Tensor, v: torch.Tensor):
-        """Write new entries after `pos`; return all keys/values so far.
-
-        `pos` advances in Model.forward, once every layer has written.
+        Returns the first `width` entries of those rows. `lens` advances in
+        Model.forward, once every layer has written.
         """
-        end = self.pos + k.shape[2]
-        self.k[layer, :, :, self.pos : end] = k
-        self.v[layer, :, :, self.pos : end] = v
-        return self.k[layer, :, :, :end], self.v[layer, :, :, :end]
+        B = k.shape[0]
+        index = torch.arange(B, device=k.device)[:, None]
+        ks, vs = self.k[layer, row : row + B], self.v[layer, row : row + B]
+        # Indexing [B,T] rows and positions around the head axis gives [B, T, H, D].
+        ks[index, :, positions] = k.transpose(1, 2)
+        vs[index, :, positions] = v.transpose(1, 2)
+        return ks[:, :, :width], vs[:, :, :width]
+
+    def move(self, src: int, dst: int) -> None:
+        n = self.lens[src]
+        self.k[:, dst, :, :n] = self.k[:, src, :, :n]
+        self.v[:, dst, :, :n] = self.v[:, src, :, :n]
+        self.lens[dst] = n
 
     @property
     def nbytes(self) -> int:
@@ -106,19 +113,19 @@ class Attention(nn.Module):
         self.v_proj = nn.Linear(cfg.hidden_size, kv_dim, bias=True)
         self.o_proj = nn.Linear(cfg.hidden_size, cfg.hidden_size, bias=False)
 
-    def forward(self, x, cos, sin, mask, cache):
+    def forward(self, x, cos, sin, mask, store):
         B, T, _ = x.shape
         q, k, v = (
             proj(x).view(B, T, -1, self.head_dim).transpose(1, 2)
             for proj in (self.q_proj, self.k_proj, self.v_proj)
         )
         q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
-        if cache is not None:
-            k, v = cache.update(self.layer, k, v)
+        if store is not None:
+            k, v = store(self.layer, k, v)
         # Grouped-query attention: each KV head serves `repeats` query heads.
         k = k.repeat_interleave(self.repeats, dim=1)
         v = v.repeat_interleave(self.repeats, dim=1)
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=mask is None and T > 1)
         return self.o_proj(out.transpose(1, 2).reshape(B, T, -1))
 
 
@@ -141,8 +148,8 @@ class Block(nn.Module):
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.mlp = MLP(cfg)
 
-    def forward(self, x, cos, sin, mask, cache):
-        x = x + self.self_attn(self.input_layernorm(x), cos, sin, mask, cache)
+    def forward(self, x, cos, sin, mask, store):
+        x = x + self.self_attn(self.input_layernorm(x), cos, sin, mask, store)
         return x + self.mlp(self.post_attention_layernorm(x))
 
 
@@ -154,27 +161,39 @@ class Model(nn.Module):
         self.layers = nn.ModuleList(Block(cfg, i) for i in range(cfg.num_hidden_layers))
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
 
-    def forward(self, tokens, cache: KVCache | None = None, last_only: bool = False):
-        """tokens [B, T] -> logits [B, T, vocab], or [B, 1, vocab] if last_only."""
-        T = tokens.shape[1]
-        past = cache.pos if cache is not None else 0
-        total = past + T
-        limit = cache.max_len if cache is not None else self.cos.shape[0]
-        if total > min(limit, self.cos.shape[0]):
-            raise ValueError(f"sequence of {total} tokens exceeds the limit of {limit}")
+    def forward(self, tokens, cache: KVCache | None = None, row: int = 0, last_only: bool = False):
+        """tokens [B, T] -> logits [B, T, vocab], or [B, 1, vocab] if last_only.
 
-        cos, sin = self.cos[past:total], self.sin[past:total]
-        # New token i sees everything cached plus new tokens up to i. A lone
-        # token sees everything, so decode steps need no mask.
+        With a cache, the B sequences continue cache rows row..row+B, which may
+        each hold a different number of tokens.
+        """
+        B, T = tokens.shape
+        past = cache.lens[row : row + B] if cache is not None else [0] * B
+        width = max(past) + T
+        limit = cache.max_len if cache is not None else self.cos.shape[0]
+        if width > limit:
+            raise ValueError(f"sequence of {width} tokens exceeds the limit of {limit}")
+
+        steps = torch.arange(width, device=tokens.device)
+        positions = torch.tensor(past, device=tokens.device)[:, None] + steps[:T]  # [B, T]
+        cos, sin = self.cos[positions][:, None], self.sin[positions][:, None]
+
+        # A token sees its own row up to its own position; anything beyond is
+        # another row's width. No mask is needed when a lone token extends rows
+        # of equal length, or for plain causal attention over an empty cache.
         mask = None
-        if T > 1:
-            mask = torch.ones(T, total, dtype=torch.bool, device=tokens.device).tril(past)
+        if min(past) != max(past) or (T > 1 and past[0] > 0):
+            mask = (steps <= positions[..., None])[:, None]  # [B, 1, T, width]
+
+        store = None
+        if cache is not None:
+            store = lambda layer, k, v: cache.update(layer, row, positions, width, k, v)
 
         x = self.embed_tokens(tokens)
         for block in self.layers:
-            x = block(x, cos, sin, mask, cache)
+            x = block(x, cos, sin, mask, store)
         if cache is not None:
-            cache.pos = total
+            cache.lens[row : row + B] = [n + T for n in past]
         if last_only:
             x = x[:, -1:]
         return F.linear(self.norm(x), self.embed_tokens.weight)  # tied output head

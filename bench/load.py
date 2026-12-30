@@ -1,0 +1,102 @@
+"""Closed-loop load test against a running server.
+
+At concurrency C, C clients each send a request, wait for it to finish, and send
+the next. The workload is seeded, so every run sends the same requests: random
+prompts (no shared prefixes) and output lengths of 32-128 tokens, ignoring EOS.
+    TTFT  request sent -> first text received, including time queued
+    TPOT  average gap between tokens after the first, for one request
+    stall longest gap between two chunks, for one request
+"""
+import argparse
+import asyncio
+import json
+import random
+import time
+
+import httpx
+import numpy as np
+
+WORDS = ("river engine cloud paper signal garden market window copper planet story bridge "
+         "winter camera forest number letter music silver road ocean table light stone").split()
+
+
+def workload(n: int, seed: int) -> list[dict]:
+    rng = random.Random(seed)
+    return [{
+        "messages": [{"role": "user", "content": " ".join(rng.choices(WORDS, k=rng.randint(20, 500)))}],
+        "max_tokens": rng.randint(32, 128), "temperature": 0, "ignore_eos": True, "stream": True,
+    } for _ in range(n)]
+
+
+async def send(client: httpx.AsyncClient, body: dict) -> dict:
+    start = time.perf_counter()
+    arrivals, usage = [], None
+    async with client.stream("POST", "/v1/chat/completions", json=body) as r:
+        r.raise_for_status()
+        async for line in r.aiter_lines():
+            if not line.startswith("data: {"):
+                continue
+            event = json.loads(line[6:])
+            if "error" in event:
+                raise RuntimeError(event["error"]["message"])
+            if event["choices"][0]["delta"].get("content"):
+                arrivals.append(time.perf_counter())
+            usage = event.get("usage", usage)
+    assert usage["completion_tokens"] == body["max_tokens"]
+    return {
+        "prompt_tokens": usage["prompt_tokens"],
+        "output_tokens": usage["completion_tokens"],
+        "ttft_s": arrivals[0] - start,
+        "tpot_s": (arrivals[-1] - arrivals[0]) / (usage["completion_tokens"] - 1),
+        "stall_s": float(np.diff(arrivals).max()),
+        "latency_s": time.perf_counter() - start,
+    }
+
+
+async def run_level(url: str, bodies: list[dict], concurrency: int) -> dict:
+    pending = iter(bodies)
+    results = []
+
+    async def client_loop(client):
+        for body in pending:
+            results.append(await send(client, body))
+
+    limits = httpx.Limits(max_connections=concurrency)
+    async with httpx.AsyncClient(base_url=url, timeout=600, limits=limits) as client:
+        start = time.perf_counter()
+        await asyncio.gather(*(client_loop(client) for _ in range(concurrency)))
+        elapsed = time.perf_counter() - start
+    return {"concurrency": concurrency, "elapsed_s": elapsed, "requests": results,
+            "output_tok_s": sum(r["output_tokens"] for r in results) / elapsed}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--url", default="http://127.0.0.1:8000")
+    ap.add_argument("--concurrency", type=int, nargs="+", default=[1, 4, 16])
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--out", help="write results as JSON")
+    args = ap.parse_args()
+
+    asyncio.run(run_level(args.url, workload(4, seed=999), 2))  # warm up
+    levels = []
+    print(f"{'conc':>4} {'reqs':>5} {'out tok/s':>10} {'TTFT p50/p95 ms':>17} "
+          f"{'TPOT p50/p95 ms':>16} {'stall p95 ms':>13} {'latency p50/p95 s':>18}")
+    for c in args.concurrency:
+        # At least 3 rounds per client, so filling and draining do not dominate.
+        level = asyncio.run(run_level(args.url, workload(max(24, 3 * c), args.seed), c))
+        levels.append(level)
+
+        def pct(key, scale=1e3, digits=0):
+            p50, p95 = np.percentile([r[key] for r in level["requests"]], [50, 95]) * scale
+            return f"{p50:.{digits}f}/{p95:.{digits}f}"
+        print(f"{c:>4} {len(level['requests']):>5} {level['output_tok_s']:>10.1f} {pct('ttft_s'):>17} "
+              f"{pct('tpot_s', digits=1):>16} {pct('stall_s').split('/')[1]:>13} {pct('latency_s', 1, 1):>18}",
+              flush=True)
+    if args.out:
+        with open(args.out, "w") as f:
+            json.dump({"seed": args.seed, "levels": levels}, f, indent=1)
+
+
+if __name__ == "__main__":
+    main()

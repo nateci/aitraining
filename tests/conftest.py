@@ -9,7 +9,7 @@ from engine.model import resolve_model
 @pytest.fixture(scope="session")
 def engine():
     # float32: in bf16, rounding alone can flip a near-tied greedy choice.
-    return Engine(max_len=2048, dtype=torch.float32)
+    return Engine(max_len=2048, max_batch=6, dtype=torch.float32)
 
 
 @pytest.fixture(scope="session")

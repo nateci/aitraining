@@ -1,6 +1,7 @@
 """HTTP API: a subset of OpenAI's chat completions, with streaming.
 
-One worker thread owns the GPU and takes requests from a queue in order.
+One worker thread owns the GPU. It admits requests from a queue, in order, into
+the running batch.
 """
 import argparse
 import asyncio
@@ -11,7 +12,6 @@ import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
 from typing import Literal
 
 import uvicorn
@@ -19,7 +19,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from .engine import DEFAULT_MODEL, Detokenizer, Engine
+from .engine import DEFAULT_MODEL, Detokenizer, Engine, Sequence
 from .sampling import SamplingParams
 
 log = logging.getLogger("engine")
@@ -44,14 +44,18 @@ class ChatRequest(BaseModel):
     ignore_eos: bool = False
 
 
-@dataclass
 class Job:
-    prompt_ids: list[int]
-    params: SamplingParams
-    loop: asyncio.AbstractEventLoop
-    events: asyncio.Queue = field(default_factory=asyncio.Queue)
-    cancelled: threading.Event = field(default_factory=threading.Event)
-    submitted: float = field(default_factory=time.perf_counter)
+    """A request in flight, linking its sequence to the client waiting for it."""
+
+    def __init__(self, seq: Sequence, tokenizer, loop: asyncio.AbstractEventLoop):
+        self.seq = seq
+        self.detok = Detokenizer(tokenizer)
+        self.loop = loop
+        self.events: asyncio.Queue = asyncio.Queue()
+        self.cancelled = threading.Event()
+        self.sent = 0  # output tokens already passed to the detokenizer
+        self.submitted = time.perf_counter()
+        self.started = self.first = None
 
     def emit(self, kind: str, value) -> None:
         """Hand an event from the worker thread to the request's event loop."""
@@ -60,59 +64,94 @@ class Job:
         except RuntimeError:  # loop closed: the server is shutting down
             self.cancelled.set()
 
+    def publish(self) -> None:
+        """Send whatever the last engine step produced."""
+        now = time.perf_counter()
+        seq = self.seq
+        text = "".join(self.detok.push(t) for t in seq.output[self.sent :])
+        self.sent = len(seq.output)
+        self.first = self.first or now
+        if seq.finish_reason:
+            text += self.detok.flush()
+        if text:
+            self.emit("text", text)
+        if seq.finish_reason:
+            prompt, completion = len(seq.prompt_ids), len(seq.output)
+            self.emit("done", {
+                "finish_reason": seq.finish_reason,
+                "usage": {
+                    "prompt_tokens": prompt,
+                    "completion_tokens": completion,
+                    "total_tokens": prompt + completion,
+                },
+                "timings": {
+                    "queue_s": self.started - self.submitted,
+                    "ttft_s": self.first - self.submitted,
+                    "total_s": now - self.submitted,
+                },
+            })
+
 
 class Worker:
     def __init__(self, engine: Engine):
         self.engine = engine
-        self.jobs: queue.Queue[Job | None] = queue.Queue()
+        self.waiting: queue.Queue[Job | None] = queue.Queue()  # None wakes it up to stop
+        self.active: list[Job] = []
         self.stopping = threading.Event()
         self.thread = threading.Thread(target=self._run, name="gpu-worker", daemon=True)
         self.thread.start()
 
     def stop(self) -> None:
         self.stopping.set()
-        self.jobs.put(None)
+        self.waiting.put(None)
         self.thread.join(timeout=10)
 
     def _run(self) -> None:
-        while (job := self.jobs.get()) is not None:
-            if job.cancelled.is_set():
-                continue
-            try:
-                self._generate(job)
-            except Exception as e:  # one bad request must not kill the worker
-                log.exception("generation failed")
-                job.emit("error", f"{type(e).__name__}: {e}")
+        while not self.stopping.is_set():
+            # At most one prefill per step: a burst of arrivals then slows running
+            # requests down instead of freezing them until every prompt is done.
+            if self.engine.has_room:
+                self._admit()
+            self._step()
 
-    def _generate(self, job: Job) -> None:
-        started = time.perf_counter()
-        first = None
-        count = 0
-        detok = Detokenizer(self.engine.tokenizer)
-        for token in self.engine.generate(job.prompt_ids, job.params):
-            if first is None:
-                first = time.perf_counter()
-            count += 1
-            if text := detok.push(token):
-                job.emit("text", text)
-            if job.cancelled.is_set() or self.stopping.is_set():
-                break
-        ended = time.perf_counter()
-        if text := detok.flush():
-            job.emit("text", text)
-        job.emit("done", {
-            "finish_reason": "length" if count == job.params.max_tokens else "stop",
-            "usage": {
-                "prompt_tokens": len(job.prompt_ids),
-                "completion_tokens": count,
-                "total_tokens": len(job.prompt_ids) + count,
-            },
-            "timings": {
-                "queue_s": started - job.submitted,
-                "ttft_s": (first or ended) - job.submitted,
-                "total_s": ended - job.submitted,
-            },
-        })
+    def _admit(self) -> None:
+        try:
+            job = self.waiting.get(block=not self.active)  # sleep only when idle
+        except queue.Empty:
+            return
+        if job is None or job.cancelled.is_set():
+            return
+        job.started = time.perf_counter()
+        try:
+            self.engine.start(job.seq)
+        except Exception as e:  # only this request is affected
+            self._fail([job], e)
+            return
+        job.publish()
+        if not job.seq.finish_reason:
+            self.active.append(job)
+
+    def _step(self) -> None:
+        for job in [j for j in self.active if j.cancelled.is_set()]:
+            self.engine.remove(job.seq)
+            self.active.remove(job)
+        if not self.active:
+            return
+        try:
+            self.engine.step()
+        except Exception as e:  # the whole batch shares the step, so all of it fails
+            self.engine.running.clear()
+            self._fail(self.active, e)
+            self.active = []
+            return
+        for job in self.active:
+            job.publish()
+        self.active = [j for j in self.active if not j.seq.finish_reason]
+
+    def _fail(self, jobs: list[Job], e: Exception) -> None:
+        log.error("generation failed", exc_info=e)
+        for job in jobs:
+            job.emit("error", f"{type(e).__name__}: {e}")
 
 
 def create_app(engine: Engine) -> FastAPI:
@@ -129,7 +168,7 @@ def create_app(engine: Engine) -> FastAPI:
         worker = app.state.worker
         if not worker.thread.is_alive():
             raise HTTPException(503, "GPU worker is not running")
-        return {"status": "ok", "model": engine.name, "queued": worker.jobs.qsize()}
+        return {"status": "ok", "model": engine.name, "running": len(worker.active), "queued": worker.waiting.qsize()}
 
     @app.post("/v1/chat/completions")
     async def chat(req: ChatRequest):
@@ -142,8 +181,8 @@ def create_app(engine: Engine) -> FastAPI:
         except ValueError as e:
             raise HTTPException(400, str(e))
 
-        job = Job(prompt_ids, params, asyncio.get_running_loop())
-        app.state.worker.jobs.put(job)
+        job = Job(Sequence(prompt_ids, params), engine.tokenizer, asyncio.get_running_loop())
+        app.state.worker.waiting.put(job)
         base = {
             "id": f"chatcmpl-{uuid.uuid4().hex}",
             "created": int(time.time()),
@@ -196,10 +235,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default=DEFAULT_MODEL, help="Hugging Face id or local folder")
     ap.add_argument("--max-len", type=int, default=4096, help="prompt + output token limit")
+    ap.add_argument("--max-batch", type=int, default=16, help="requests generated at once")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     args = ap.parse_args()
-    uvicorn.run(create_app(Engine(args.model, args.max_len)), host=args.host, port=args.port)
+    engine = Engine(args.model, args.max_len, args.max_batch)
+    uvicorn.run(create_app(engine), host=args.host, port=args.port)
 
 
 if __name__ == "__main__":
