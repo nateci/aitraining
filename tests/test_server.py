@@ -63,7 +63,7 @@ def test_cancelled_request_leaves_the_batch(client, engine):
     job.cancelled.set()
     wait_for(lambda: not worker.jobs)
     assert engine.running == [] and not seq.finish_reason
-    assert len(engine.cache.free) == engine.cache.num_blocks
+    assert engine.cache.available == engine.cache.num_blocks
     loop.close()
 
 
@@ -72,6 +72,15 @@ def wait_for(condition, timeout=20):
     while not condition():
         assert time.time() < deadline, "timed out"
         time.sleep(0.01)
+
+
+def test_reports_cached_tokens(client):
+    req = body("A long question, unique to this test. " * 20)
+    first, second = (client.post(URL, json=req).json() for _ in range(2))
+    cached = [r["usage"]["prompt_tokens_details"]["cached_tokens"] for r in (first, second)]
+    prompt = first["usage"]["prompt_tokens"]
+    assert cached[0] < 64 and prompt - 32 <= cached[1] < prompt
+    assert first["choices"] == second["choices"]
 
 
 def test_finish_reasons(client):
@@ -96,7 +105,7 @@ def test_bad_requests(client, req, status):
 def test_worker_survives_a_failure(client, engine, monkeypatch):
     def boom(*a):
         raise RuntimeError("boom")
-    for method in ("start", "step"):
+    for method in ("start", "step", "next_admission"):
         with monkeypatch.context() as m:
             m.setattr(engine, method, boom)
             assert client.post(URL, json=body()).status_code == 500

@@ -1,7 +1,8 @@
 """Continuous batching over a shared pool of cache blocks.
 
 Sequences join and leave the running batch at every step. When the pool runs dry,
-the newest one gives up its blocks and is recomputed later.
+the newest one gives up its blocks and is recomputed later. Sequences that start
+with the same tokens share cache blocks.
 """
 import random
 from collections import deque
@@ -25,7 +26,12 @@ class Sequence:
         self.rng = random.Random(params.seed)
         self.output: list[int] = []  # excludes EOS
         self.row = CacheRow()
+        self.cached_tokens = 0  # prompt tokens found in the cache when first started
         self.finish_reason: str | None = None  # "stop" or "length" once finished
+
+    @property
+    def tokens(self) -> list[int]:
+        return self.prompt_ids + self.output
 
     def accept(self, token: int, eos_ids: set[int]) -> None:
         if token in eos_ids and not self.params.ignore_eos:
@@ -44,7 +50,7 @@ class Engine:
     """
 
     def __init__(self, model=DEFAULT_MODEL, max_len=4096, max_batch=64, kv_tokens=65536,
-                 device="cuda", dtype=torch.bfloat16):
+                 prefix_cache=True, device="cuda", dtype=torch.bfloat16):
         if kv_tokens // BLOCK < KVCache.blocks_for(max_len):
             # Preemption relies on the oldest sequence always being able to finish.
             raise ValueError(f"kv_tokens ({kv_tokens}) cannot hold one {max_len}-token sequence")
@@ -53,6 +59,7 @@ class Engine:
         self.device = device
         self.max_len = max_len
         self.max_batch = max_batch
+        self.prefix_cache = prefix_cache
         self.tokenizer = AutoTokenizer.from_pretrained(path)
         self.model = load_model(path, max_len, device, dtype)
         self.cache = KVCache(self.model.cfg, kv_tokens, device, dtype)
@@ -87,36 +94,57 @@ class Engine:
         for seq, token in zip(seqs, picks):
             seq.accept(token, self.eos_ids)
             if seq.finish_reason:
-                self.cache.release(seq.row)
+                self._release(seq)
+
+    def _release(self, seq: Sequence) -> None:
+        """Give up a sequence's blocks, leaving their contents reusable.
+
+        This covers its output too, which the next turn of a chat will repeat.
+        """
+        if self.prefix_cache:
+            self.cache.publish(seq.row, seq.tokens)
+        self.cache.release(seq.row)
+
+    def _match(self, seq: Sequence) -> list[int]:
+        return self.cache.match(seq.tokens) if self.prefix_cache else []
 
     def next_admission(self) -> Sequence | None:
         """The first waiting sequence, if it can start now. Order is never skipped."""
         if not self.waiting or len(self.running) >= self.max_batch:
             return None
         seq = self.waiting[0]
-        need = self.cache.blocks_for(len(seq.prompt_ids) + len(seq.output))
+        # Blocks other sequences are using cost nothing to share. Idle ones do
+        # count: taking them leaves fewer available.
+        shared = sum(self.cache.refs[b] > 0 for b in self._match(seq))
+        need = self.cache.blocks_for(len(seq.tokens)) - shared
         # Leave a spare block per running sequence. Otherwise the newcomer would
         # likely be preempted within a few steps and its prefill wasted.
-        if self.running and len(self.cache.free) < need + len(self.running):
+        if self.running and self.cache.available < need + len(self.running):
             return None
         return seq
 
     def start(self, seq: Sequence) -> None:
         """Prefill a sequence, produce its next token, and add it to the batch.
 
-        After a preemption this also recomputes the output so far.
+        Skips whatever prefix is cached. After a preemption this also recomputes
+        the output so far.
         """
         if seq in self.waiting:
             self.waiting.remove(seq)
         self.check(seq.prompt_ids, seq.params)
-        tokens = seq.prompt_ids + seq.output
-        if not self.cache.grow(seq.row, len(tokens)):
-            raise RuntimeError("out of cache blocks")
+        tokens = seq.tokens
+        self.cache.reuse(seq.row, self._match(seq))
+        if not seq.output:
+            seq.cached_tokens = seq.row.length
         try:
-            self._forward([tokens], [seq])
+            if not self.cache.grow(seq.row, len(tokens)):
+                raise RuntimeError("out of cache blocks")
+            self._forward([tokens[seq.row.length :]], [seq])
         except Exception:
             self.cache.release(seq.row)
             raise
+        if self.prefix_cache:
+            self.cache.publish(seq.row, tokens)  # shareable while still running
         if not seq.finish_reason:
             self.running.append(seq)
 
@@ -133,7 +161,7 @@ class Engine:
 
     def _preempt(self, seq: Sequence) -> None:
         self.running.remove(seq)
-        self.cache.release(seq.row)
+        self._release(seq)
         self.waiting.appendleft(seq)
         self.preemptions += 1
 
@@ -141,7 +169,7 @@ class Engine:
         """Drop a sequence that is waiting or running, for example when cancelled."""
         if seq in self.running:
             self.running.remove(seq)
-            self.cache.release(seq.row)
+            self._release(seq)
         elif seq in self.waiting:
             self.waiting.remove(seq)
 

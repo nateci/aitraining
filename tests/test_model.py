@@ -21,24 +21,24 @@ def ids_for(engine, prompt):
     return engine.encode_chat([{"role": "user", "content": prompt}])
 
 
-@pytest.mark.parametrize("prompt", PROMPTS, ids=range(len(PROMPTS)))
+@pytest.fixture(scope="module")
+def expected(hf_reference):
+    return hf_reference(PROMPTS)
+
+
+@pytest.mark.parametrize("i", range(len(PROMPTS)))
 @torch.inference_mode()
-def test_logits_match_hf(engine, hf, prompt):
-    x = torch.tensor([ids_for(engine, prompt)], device="cuda")
-    torch.testing.assert_close(engine.model(x), hf(x).logits, atol=2e-3, rtol=1e-3)
+def test_logits_match_hf(expected, engine, i):
+    ids, logits, _ = expected[i]
+    assert ids_for(engine, PROMPTS[i]) == ids
+    ours = engine.model(torch.tensor([ids], device="cuda")).cpu()
+    torch.testing.assert_close(ours, logits, atol=2e-3, rtol=1e-3)
 
 
-@pytest.mark.parametrize("prompt", PROMPTS, ids=range(len(PROMPTS)))
-def test_greedy_tokens_match_hf(engine, hf, prompt):
-    ids = ids_for(engine, prompt)
-    x = torch.tensor([ids], device="cuda")
-    out = hf.generate(
-        x, attention_mask=torch.ones_like(x), max_new_tokens=100, do_sample=False,
-        eos_token_id=list(engine.eos_ids), pad_token_id=151643,
-    )[0, len(ids):].tolist()
-    if out[-1] in engine.eos_ids:
-        out.pop()
-    assert list(engine.generate(ids, SamplingParams(max_tokens=100, temperature=0))) == out
+@pytest.mark.parametrize("i", range(len(PROMPTS)))
+def test_greedy_tokens_match_hf(expected, engine, i):
+    ids, _, tokens = expected[i]
+    assert list(engine.generate(ids, SamplingParams(max_tokens=100, temperature=0))) == tokens
 
 
 @pytest.mark.parametrize("chunks", [[1] * 40, [25] + [1] * 15, [10, 17, 1, 12]])

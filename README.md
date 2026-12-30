@@ -8,7 +8,7 @@ and weight download, and in tests as the reference to match.
 ## Status
 
 - [x] **Stage 1: correct engine.** KV-cached decoding, sampling, streaming HTTP API
-- [ ] **Stage 2: optimizations.** Continuous batching and memory-aware scheduling are done; prefix reuse is next
+- [x] **Stage 2: optimizations.** Continuous batching, memory-aware scheduling, prefix reuse
 - [ ] **Stage 3: benchmarks and deployment.** Load tests, metrics, Docker, public report
 
 ## Run it
@@ -58,6 +58,15 @@ it needs one, so memory follows actual length, not the longest possible request.
   random stream is kept, so its output does not change. The oldest request always
   advances, so the engine cannot stall.
 
+**Prefix reuse.** Requests that start with the same tokens, such as a shared system
+prompt or the earlier turns of a chat, share cache blocks and skip that part of
+the prefill. Each full block is published under a hash of its tokens and all
+tokens before it. Finished requests leave their blocks behind, and the least
+recently used are evicted when space is needed. Responses report the hits as
+`usage.prompt_tokens_details.cached_tokens`; `--no-prefix-cache` turns it off.
+The cache is shared by all clients, and a faster first token can reveal that
+someone else sent the same prefix, so turn it off if clients do not trust each other.
+
 PyTorch's attention needs contiguous rows, so each step gathers the blocks of all
 running requests. Decode steps avoid the further copy that grouped-query attention
 usually costs by letting query heads share one key/value head directly.
@@ -70,9 +79,40 @@ usually costs by letting query heads share one key/value head directly.
 
 These compare logits and 100-token greedy output with Hugging Face in float32,
 check cached decoding against a full forward pass, and exercise the HTTP API.
-Batched and preempted requests with mixed lengths and sampling settings must
+Batched, preempted and prefix-sharing requests with mixed lengths and sampling settings must
 produce exactly what each produces alone. That guarantee is tested in float32; in bf16, which the
 server uses, rounding can occasionally change a near-tied choice.
+
+To protect a laptop GPU, run long jobs under the watchdog. It waits for the GPU to
+cool first, and kills the job at 82 C:
+
+```
+.venv\Scripts\python -m bench.gpu_guard -- .venv\Scripts\python -m pytest
+```
+
+## Stage 2: prefix reuse
+
+HTTP load test with the same code, reuse off and on. Runs were made in the order off,
+on, on, off, each from a cooled GPU; pairs show both runs.
+
+| Workload | Clients | Reuse | Output tok/s | TTFT p50 (ms) | Longest stall p95 (ms) | Prompt tokens cached |
+|---|---:|---|---:|---:|---:|---:|
+| Same 2,000-word system prompt | 1 | off | 41 | 95 | 51 | 0% |
+| | | on | 39 | **40** | 75 | 84% |
+| Same 2,000-word system prompt | 16 | off | 283, 292 | 209, 182 | 133, 133 | 0% |
+| | | on | **378, 387** | **87, 91** | 78, 73 | 85% |
+| Unrelated prompts | 16 | off | 395, 413 | 74, 72 | 94, 92 | 0% |
+| | | on | 384, 352 | 78, 77 | 106, 108 | 0% |
+
+With 16 clients sharing a long prompt, throughput rises about 33% and the first token
+arrives in under half the time. Running requests also stall less, because each new
+arrival needs a much shorter prefill.
+
+On unrelated prompts reuse measured about 9% slower. The cause is not known: timed in
+isolation, decode steps differ by about 1% and hashing a prompt takes 0.03 ms.
+
+These runs use driver 621.47 and cooler starts than the sections below, so compare
+within a table, not between tables.
 
 ## Stage 2: memory-aware scheduling
 

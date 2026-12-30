@@ -1,9 +1,11 @@
-"""Batching and preemption must not change what any request generates."""
+"""Batching, preemption and prefix reuse must not change what any request generates."""
+from collections import Counter
+
 import pytest
 import torch
 
 from engine.engine import Sequence
-from engine.model import BLOCK, KVCache
+from engine.model import BLOCK, CacheRow, KVCache
 from engine.sampling import SamplingParams
 
 GREEDY = dict(temperature=0, ignore_eos=True)
@@ -22,6 +24,15 @@ REQUESTS = [
 ]
 
 
+def generate_alone(engine, requests):
+    """Reference outputs: one request at a time, with nothing reused."""
+    engine.prefix_cache = False
+    try:
+        return [list(engine.generate(*r)) for r in requests]
+    finally:
+        engine.prefix_cache = True
+
+
 @pytest.fixture(scope="module")
 def requests(engine):
     return [(engine.encode_chat([{"role": "user", "content": c}]), p) for c, p in REQUESTS]
@@ -29,7 +40,17 @@ def requests(engine):
 
 @pytest.fixture(scope="module")
 def alone(engine, requests):
-    return [list(engine.generate(ids, p)) for ids, p in requests]
+    return generate_alone(engine, requests)
+
+
+def check_blocks(engine):
+    """Every block is in exactly one state, and reference counts are right."""
+    cache = engine.cache
+    held = Counter(b for s in engine.running for b in s.row.blocks)
+    assert sorted([*held, *cache.free, *cache.idle]) == list(range(cache.num_blocks))
+    assert cache.refs == [held[b] for b in range(cache.num_blocks)]
+    assert cache.keys == {b: k for k, b in cache.published.items()}
+    assert set(cache.idle) <= set(cache.keys) and not set(cache.free) & set(cache.keys)
 
 
 def run(engine, seqs, steps_between_arrivals=0):
@@ -43,8 +64,7 @@ def run(engine, seqs, steps_between_arrivals=0):
             engine.start(seq)
         engine.step()
         steps += 1
-        held = [b for s in engine.running for b in s.row.blocks]
-        assert sorted(held + engine.cache.free) == list(range(engine.cache.num_blocks))
+        check_blocks(engine)
         assert steps < 5000, "engine is stuck"
 
 
@@ -65,7 +85,7 @@ def growing(engine):
         p = SamplingParams(100, temperature=i % 2, top_p=0.95, top_k=50, seed=i, ignore_eos=True)
         assert KVCache.blocks_for(len(ids) + p.max_tokens) <= 5
         requests.append((ids, p))
-    return requests, [list(engine.generate(*r)) for r in requests]
+    return requests, generate_alone(engine, requests)
 
 
 @pytest.mark.parametrize("blocks", [5, 7, 12])
@@ -103,10 +123,87 @@ def test_admission_limits(engine, requests):
     assert engine.next_admission() is None  # batch is full
     engine.remove(seqs[0])
     assert engine.next_admission() is seqs[-1]
-    taken, engine.cache.free = engine.cache.free, []
+    hog = CacheRow()
+    assert engine.cache.grow(hog, engine.cache.available * BLOCK)
     assert engine.next_admission() is None  # no memory
-    engine.cache.free = taken
+    engine.cache.release(hog)
     for seq in seqs:
         engine.remove(seq)
-    assert len(engine.cache.free) == engine.cache.num_blocks and not engine.waiting
+    assert engine.cache.available == engine.cache.num_blocks and not engine.waiting
     assert engine.running == []
+
+
+def fresh_cache(engine, monkeypatch, blocks=200):
+    cache = KVCache(engine.model.cfg, blocks * BLOCK, "cuda", torch.float32)
+    monkeypatch.setattr(engine, "cache", cache)
+    monkeypatch.setattr(engine, "preemptions", 0)
+    return cache
+
+
+@pytest.fixture(scope="module")
+def shared(engine):
+    """Six requests with the same 100-token start, then different questions."""
+    prefix = engine.tokenizer.encode("You are a helpful guide to world cities. " * 30)[:100]
+    requests = []
+    for i, city in enumerate(["Paris", "Rome", "Cairo", "Lima", "Oslo", "Seoul"]):
+        ids = prefix + engine.tokenizer.encode(f" Question: what is {city} known for? Answer:")
+        requests.append((ids, SamplingParams(50, temperature=i % 2, seed=i, ignore_eos=True)))
+    return requests, generate_alone(engine, requests)
+
+
+@pytest.mark.parametrize("blocks", [200, 12, 6])  # ample, tight, one sequence's worth
+def test_shared_prefix_does_not_change_output(engine, shared, monkeypatch, blocks):
+    requests, alone = shared
+    fresh_cache(engine, monkeypatch, blocks)
+    for _ in range(2):  # the second round starts from a used cache
+        seqs = [Sequence(*r) for r in requests]
+        run(engine, seqs)
+        assert [s.output for s in seqs] == alone
+    if blocks == 12:
+        assert engine.preemptions > 0
+    if blocks == 200:
+        assert all(s.cached_tokens >= 96 for s in seqs)
+
+
+def test_running_sequences_share_blocks(engine, shared, monkeypatch):
+    cache = fresh_cache(engine, monkeypatch)
+    seqs = [Sequence(*r) for r in shared[0]]
+    for seq in seqs:
+        engine.start(seq)
+    assert [s.cached_tokens for s in seqs] == [0] + [96] * 5
+    assert len({tuple(s.row.blocks[:3]) for s in seqs}) == 1
+    assert cache.refs[seqs[0].row.blocks[0]] == 6
+    for seq in seqs:
+        engine.remove(seq)
+    check_blocks(engine)
+
+
+def test_next_chat_turn_reuses_the_answer(engine, shared, monkeypatch):
+    fresh_cache(engine, monkeypatch)
+    ids, p = shared[0][0]
+    answer = list(engine.generate(ids, p))
+    follow_up = ids + answer + engine.tokenizer.encode(" And what about its food?")
+    seq = Sequence(follow_up, p)
+    run(engine, [seq])
+    # The last answer token was never fed to the model, so it is not cached.
+    assert seq.cached_tokens == (len(ids) + len(answer) - 1) // BLOCK * BLOCK
+    assert [seq.output] == generate_alone(engine, [(follow_up, p)])
+
+
+def test_prompt_ending_on_a_block_boundary(engine, shared, monkeypatch):
+    fresh_cache(engine, monkeypatch)
+    request = (shared[0][0][0][:96], SamplingParams(10, **GREEDY))
+    alone = generate_alone(engine, [request])
+    seqs = [Sequence(*request) for _ in range(2)]
+    for seq in seqs:
+        run(engine, [seq])
+    assert [s.output for s in seqs] == alone * 2
+    assert seqs[1].cached_tokens == 64  # not 96: something must be left to compute
+
+
+def test_different_start_is_not_reused(engine, shared, monkeypatch):
+    cache = fresh_cache(engine, monkeypatch)
+    ids, p = shared[0][0]
+    list(engine.generate(ids, p))
+    assert len(cache.match(ids)) == 3
+    assert cache.match([ids[0] + 1] + ids[1:]) == []  # later blocks are identical

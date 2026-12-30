@@ -3,13 +3,17 @@
 Module names mirror the Hugging Face checkpoint so weights load by name.
 Shapes: B batch, T new tokens, P cached tokens, H heads, D head dim.
 """
+import hashlib
 import json
+from array import array
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 from huggingface_hub import snapshot_download
+from huggingface_hub.errors import LocalEntryNotFoundError
 from safetensors.torch import load_file
 from torch import nn
 
@@ -56,6 +60,16 @@ class KVCache:
 
     Sequences take blocks as they grow, so memory follows actual length instead
     of being reserved for the longest possible sequence.
+
+    Full blocks can be published under a key covering their tokens and all tokens
+    before them. Sequences starting with the same tokens then share those blocks.
+    Shared blocks are never written to: a sequence only writes past its length,
+    and a reused prefix always ends on a block boundary.
+
+    Each block is in exactly one state:
+        free   holds nothing useful
+        in use refs[block] > 0
+        idle   published but unused; reusable, and evicted oldest first
     """
 
     def __init__(self, cfg: ModelConfig, tokens: int, device, dtype):
@@ -64,22 +78,78 @@ class KVCache:
         self.k = torch.zeros(shape, device=device, dtype=dtype)
         self.v = torch.zeros(shape, device=device, dtype=dtype)
         self.free = list(range(self.num_blocks))
+        self.refs = [0] * self.num_blocks
+        self.published: dict[bytes, int] = {}  # key -> block
+        self.keys: dict[int, bytes] = {}  # block -> key
+        self.idle: OrderedDict[int, None] = OrderedDict()
+
+    @property
+    def available(self) -> int:
+        return len(self.free) + len(self.idle)
 
     @staticmethod
     def blocks_for(tokens: int) -> int:
         return -(-tokens // BLOCK)
 
+    @staticmethod
+    def _block_keys(tokens: list[int]):
+        """One key per full block. Each hashes the previous key, so it covers the whole prefix."""
+        key = b""
+        for i in range(0, len(tokens) - BLOCK + 1, BLOCK):
+            key = hashlib.sha256(key + array("q", tokens[i : i + BLOCK]).tobytes()).digest()
+            yield key
+
+    def match(self, tokens: list[int]) -> list[int]:
+        """Published blocks holding the longest prefix of `tokens`.
+
+        Always leaves at least one token out, because the model must process
+        something to produce the next one.
+        """
+        blocks = []
+        for key in self._block_keys(tokens[:-1]):
+            if key not in self.published:
+                break
+            blocks.append(self.published[key])
+        return blocks
+
+    def reuse(self, row: CacheRow, blocks: list[int]) -> None:
+        """Start an empty row with the blocks returned by match()."""
+        for b in blocks:
+            self.refs[b] += 1
+            self.idle.pop(b, None)
+        row.blocks, row.length = list(blocks), len(blocks) * BLOCK
+
+    def publish(self, row: CacheRow, tokens: list[int]) -> None:
+        """Make the row's full blocks reusable. `tokens` are the ones it holds."""
+        for block, key in zip(row.blocks, self._block_keys(tokens[: row.length])):
+            if key not in self.published:
+                self.published[key] = block
+                self.keys[block] = key
+
     def grow(self, row: CacheRow, length: int) -> bool:
         """Give `row` room for `length` tokens. If blocks run out, change nothing."""
         need = self.blocks_for(length) - len(row.blocks)
-        if need > len(self.free):
+        if need > self.available:
             return False
         for _ in range(need):
-            row.blocks.append(self.free.pop())
+            if self.free:
+                block = self.free.pop()
+            else:
+                block, _ = self.idle.popitem(last=False)
+                del self.published[self.keys.pop(block)]
+            self.refs[block] = 1
+            row.blocks.append(block)
         return True
 
     def release(self, row: CacheRow) -> None:
-        self.free += row.blocks
+        # Last block first, so eviction shortens a cached prefix from its end.
+        for b in reversed(row.blocks):
+            self.refs[b] -= 1
+            if self.refs[b] == 0:
+                if b in self.keys:
+                    self.idle[b] = None
+                else:
+                    self.free.append(b)
         row.blocks, row.length = [], 0
 
     def update(self, layer: int, table, slots, width: int, k, v):
@@ -243,6 +313,12 @@ def resolve_model(name_or_path: str) -> Path:
     if Path(name_or_path).is_dir():
         return Path(name_or_path)
     patterns = ["*.json", "*.safetensors", "merges.txt", "LICENSE"]
+    try:  # a model that is already downloaded should load without a network
+        path = Path(snapshot_download(name_or_path, allow_patterns=patterns, local_files_only=True))
+        if any(path.glob("*.safetensors")):
+            return path
+    except LocalEntryNotFoundError:
+        pass
     return Path(snapshot_download(name_or_path, allow_patterns=patterns))
 
 

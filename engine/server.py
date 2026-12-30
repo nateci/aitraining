@@ -85,6 +85,7 @@ class Job:
                     "prompt_tokens": prompt,
                     "completion_tokens": completion,
                     "total_tokens": prompt + completion,
+                    "prompt_tokens_details": {"cached_tokens": seq.cached_tokens},
                 },
                 "timings": {
                     "queue_s": self.started - self.submitted,
@@ -110,18 +111,25 @@ class Worker:
 
     def _run(self) -> None:
         while not self.stopping.is_set():
-            self._receive()
-            for job in [j for j in self.jobs.values() if j.cancelled.is_set()]:
-                self.engine.remove(job.seq)
+            try:
+                self._loop_once()
+            except Exception as e:
+                # Never let the thread die: every client would wait forever.
+                self._fail(list(self.jobs), e)
+
+    def _loop_once(self) -> None:
+        self._receive()
+        for job in [j for j in self.jobs.values() if j.cancelled.is_set()]:
+            self.engine.remove(job.seq)
+            del self.jobs[job.seq]
+        # At most one prefill per step: a burst of arrivals then slows running
+        # requests down instead of freezing them until every prompt is done.
+        self._admit()
+        self._step()
+        for job in list(self.jobs.values()):
+            job.publish()
+            if job.seq.finish_reason:
                 del self.jobs[job.seq]
-            # At most one prefill per step: a burst of arrivals then slows running
-            # requests down instead of freezing them until every prompt is done.
-            self._admit()
-            self._step()
-            for job in list(self.jobs.values()):
-                job.publish()
-                if job.seq.finish_reason:
-                    del self.jobs[job.seq]
 
     def _receive(self) -> None:
         try:
@@ -180,7 +188,8 @@ def create_app(engine: Engine) -> FastAPI:
             "model": engine.name,
             "running": len(engine.running),
             "queued": len(engine.waiting) + worker.inbox.qsize(),
-            "kv_blocks_used": cache.num_blocks - len(cache.free),
+            "kv_blocks_used": cache.num_blocks - cache.available,
+            "kv_blocks_idle": len(cache.idle),
             "kv_blocks_total": cache.num_blocks,
             "preemptions": engine.preemptions,
         }
@@ -253,10 +262,13 @@ def main():
     ap.add_argument("--max-batch", type=int, default=64, help="most requests generated at once")
     ap.add_argument("--kv-tokens", type=int, default=65536,
                     help="size of the KV cache, in tokens shared by all requests")
+    ap.add_argument("--no-prefix-cache", action="store_true",
+                    help="recompute every prompt in full, for benchmarks")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     args = ap.parse_args()
-    engine = Engine(args.model, args.max_len, args.max_batch, args.kv_tokens)
+    engine = Engine(args.model, args.max_len, args.max_batch, args.kv_tokens,
+                    prefix_cache=not args.no_prefix_cache)
     print(f"KV cache: {engine.cache.num_blocks} blocks, {engine.cache.nbytes / 1e9:.2f} GB")
     uvicorn.run(create_app(engine), host=args.host, port=args.port)
 
