@@ -17,11 +17,11 @@ Output tokens per second on the same GPU, each system in its own Linux container
 
 | Clients | Hugging Face, one at a time | Hugging Face, static batching | This engine | vLLM |
 |---:|---:|---:|---:|---:|
-| 1 | 44 | same | 48 | 189 |
-| 16 | 44 | 327 | 433 | 1,518 |
-| 64 | not run | not completed | 1,067 | 3,452 |
+| 1 | 44 | same | 71 | 189 |
+| 16 | 44 | 327 | 575 | 1,518 |
+| 64 | not run | not completed | 1,394 | 3,452 |
 
-vLLM is 3 to 4x faster. The [benchmark report](BENCHMARKS.md) has latency, method and
+vLLM is about 2.5x faster. The [benchmark report](BENCHMARKS.md) has latency, method and
 limits. The Stage 1 and 2 sections below are older measurements of each change on its own.
 
 ## Run it with Docker

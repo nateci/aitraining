@@ -1,6 +1,10 @@
 """Qwen2/Qwen2.5 decoder and its KV cache, written from scratch.
 
-Module names mirror the Hugging Face checkpoint so weights load by name.
+Module names mirror the Hugging Face checkpoint so weights load by name, except that
+the query, key and value projections are merged into one.
+
+In a decode step each GPU operation is tiny and launching it costs more than the
+arithmetic, so the code below prefers few operations over obvious ones.
 Shapes: B batch, T new tokens, P cached tokens, H heads, D head dim.
 """
 import hashlib
@@ -171,29 +175,44 @@ class KVCache:
 
 
 class RMSNorm(nn.Module):
+    """x / sqrt(mean(x^2) + eps) * weight, using PyTorch's single-kernel LayerNorm.
+
+    LayerNorm also subtracts the mean. Normalizing x together with -x makes the mean
+    zero and the variance mean(x^2), which is exactly RMSNorm. It takes 2 GPU
+    operations instead of 8, and accumulates in float32 internally.
+    """
+
     def __init__(self, dim: int, eps: float):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(dim))
         self.eps = eps
 
+    def prepare(self) -> None:
+        """Build the constants. Called once the weights are loaded."""
+        self.pair = self.weight.expand(2, -1).contiguous()
+        self.signs = self.weight.new_tensor([[1.0], [-1.0]])
+
     def forward(self, x):
-        h = x.float()  # squares lose too much precision in bf16
-        h = h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + self.eps)
-        return self.weight * h.to(x.dtype)
+        both = x[..., None, :] * self.signs  # [..., 2, dim]
+        return F.layer_norm(both, self.pair.shape, self.pair, None, self.eps)[..., 0, :]
 
 
 def rope_table(cfg: ModelConfig, max_len: int, device, dtype):
-    """cos/sin for each position, shape [max_len, D]. Computed in float32, then cast."""
+    """cos and signed sin for each position, shape [max_len, D].
+
+    The rotation is (a cos - b sin, b cos + a sin). The minus sign is stored in the
+    table, to save negating b every time. Computed in float32, then cast.
+    """
     d = cfg.head_dim
     inv_freq = 1.0 / cfg.rope_theta ** (torch.arange(0, d, 2, device=device).float() / d)
     angles = torch.outer(torch.arange(max_len, device=device).float(), inv_freq)
-    angles = torch.cat((angles, angles), dim=-1)
-    return angles.cos().to(dtype), angles.sin().to(dtype)
+    cos, sin = angles.cos(), angles.sin()
+    return torch.cat((cos, cos), dim=-1).to(dtype), torch.cat((-sin, sin), dim=-1).to(dtype)
 
 
 def apply_rope(x, cos, sin):
     a, b = x.chunk(2, dim=-1)
-    return x * cos + torch.cat((-b, a), dim=-1) * sin
+    return torch.addcmul(x * cos, torch.cat((b, a), dim=-1), sin)
 
 
 class Attention(nn.Module):
@@ -201,20 +220,18 @@ class Attention(nn.Module):
         super().__init__()
         self.layer = layer
         self.head_dim = cfg.head_dim
-        self.repeats = cfg.num_attention_heads // cfg.num_key_value_heads
-        kv_dim = cfg.num_key_value_heads * cfg.head_dim
-        self.q_proj = nn.Linear(cfg.hidden_size, cfg.hidden_size, bias=True)
-        self.k_proj = nn.Linear(cfg.hidden_size, kv_dim, bias=True)
-        self.v_proj = nn.Linear(cfg.hidden_size, kv_dim, bias=True)
+        self.heads, self.kv_heads = cfg.num_attention_heads, cfg.num_key_value_heads
+        self.repeats = self.heads // self.kv_heads
+        qkv_dim = (self.heads + 2 * self.kv_heads) * cfg.head_dim
+        self.qkv_proj = nn.Linear(cfg.hidden_size, qkv_dim, bias=True)
         self.o_proj = nn.Linear(cfg.hidden_size, cfg.hidden_size, bias=False)
 
     def forward(self, x, cos, sin, mask, store):
         B, T, _ = x.shape
-        q, k, v = (
-            proj(x).view(B, T, -1, self.head_dim).transpose(1, 2)
-            for proj in (self.q_proj, self.k_proj, self.v_proj)
-        )
-        q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+        # As a 2D input, the product and the bias are one operation.
+        qkv = self.qkv_proj(x.flatten(0, 1)).view(B, T, -1, self.head_dim).transpose(1, 2)
+        qk, v = qkv.split((self.heads + self.kv_heads, self.kv_heads), dim=1)
+        q, k = apply_rope(qk, cos, sin).split((self.heads, self.kv_heads), dim=1)
         if store is not None:
             k, v = store(self.layer, k, v)
         # Grouped-query attention: each KV head serves `repeats` query heads.
@@ -332,6 +349,13 @@ def load_model(path: Path, max_len: int, device="cuda", dtype=torch.bfloat16) ->
     for shard in sorted(path.glob("*.safetensors")):
         for name, tensor in load_file(shard, device=str(device)).items():
             state[name.removeprefix("model.")] = tensor.to(dtype)
+    for i in range(cfg.num_hidden_layers):
+        for kind in ("weight", "bias"):
+            name = f"layers.{i}.self_attn.{{}}_proj.{kind}"
+            state[name.format("qkv")] = torch.cat([state.pop(name.format(p)) for p in "qkv"])
     model.load_state_dict(state, strict=True, assign=True)
+    for module in model.modules():
+        if isinstance(module, RMSNorm):
+            module.prepare()
     model.cos, model.sin = rope_table(cfg, max_len, device, dtype)
     return model.eval().requires_grad_(False)

@@ -100,6 +100,7 @@ def load(system: str, workload: str, round_: int, max_temp: int) -> None:
 
 
 def run(args) -> None:
+    SYSTEMS["engine"] = [args.image]
     os.makedirs(OUT, exist_ok=True)
     names = args.systems or list(SYSTEMS)
     shift = args.round % len(names)
@@ -161,17 +162,21 @@ def report(args) -> None:
 
 
 def main():
+    global OUT
     ap = argparse.ArgumentParser()
+    ap.add_argument("--dir", default=OUT, help="where the results are kept")
     sub = ap.add_subparsers(required=True)
     p = sub.add_parser("run")
     p.add_argument("--round", type=int, default=0)
     p.add_argument("--systems", nargs="+", choices=SYSTEMS)
     p.add_argument("--max-temp", type=int, default=82)
+    p.add_argument("--image", default="inference-engine", help="engine image, to compare two versions")
     p.set_defaults(fn=run)
     p = sub.add_parser("report")
     p.add_argument("--rounds", type=int, default=3)
     p.set_defaults(fn=report)
     args = ap.parse_args()
+    OUT = os.path.abspath(args.dir)
     args.fn(args)
 
 
