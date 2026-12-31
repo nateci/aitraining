@@ -1,7 +1,7 @@
 # Small LLM inference engine
 
-A from-scratch inference engine for Qwen2.5 (0.5B and 1.5B) in PyTorch, built to
-run on an 8 GB laptop RTX 4070. The transformer, KV cache, sampling and serving
+A from-scratch inference engine for Qwen2.5 in PyTorch, built to run on an 8 GB
+laptop RTX 4070. Tested with the 0.5B model; 1.5B has the same architecture but is untested. The transformer, KV cache, sampling and serving
 loop are written here; Hugging Face is used at runtime only for the tokenizer
 and weight download, and in tests as the reference to match.
 
@@ -9,7 +9,20 @@ and weight download, and in tests as the reference to match.
 
 - [x] **Stage 1: correct engine.** KV-cached decoding, sampling, streaming HTTP API
 - [x] **Stage 2: optimizations.** Continuous batching, memory-aware scheduling, prefix reuse
-- [ ] **Stage 3: benchmarks and deployment.** Load tests, metrics and Docker are done; the final report is next
+- [x] **Stage 3: benchmarks and deployment.** Load tests, metrics, Docker, comparison report
+
+## Results
+
+Output tokens per second on the same GPU, each system in its own Linux container:
+
+| Clients | Hugging Face, one at a time | Hugging Face, static batching | This engine | vLLM |
+|---:|---:|---:|---:|---:|
+| 1 | 44 | same | 48 | 189 |
+| 16 | 44 | 327 | 433 | 1,518 |
+| 64 | not run | not completed | 1,067 | 3,452 |
+
+vLLM is 3 to 4x faster. The [benchmark report](BENCHMARKS.md) has latency, method and
+limits. The Stage 1 and 2 sections below are older measurements of each change on its own.
 
 ## Run it with Docker
 
@@ -31,7 +44,7 @@ python -m venv .venv
 .venv\Scripts\python -m engine.server
 ```
 
-This needs Python 3.12. The first run downloads about 1 GB of weights. For the larger model, add
+This needs Python 3.12. The first run downloads about 1 GB of weights. For the larger, untested model, add
 `--model Qwen/Qwen2.5-1.5B-Instruct`.
 
 ```
@@ -41,7 +54,7 @@ curl http://127.0.0.1:8000/v1/chat/completions -H "Content-Type: application/jso
 The endpoint is a subset of OpenAI's chat completions: `messages`, `stream`,
 `max_tokens`, `temperature`, `top_p`, `top_k`, `seed`, plus `ignore_eos` for
 benchmarks. Unsupported options are rejected with a 422. Responses include
-`timings` (queue time, time to first token, total). `GET /health` reports status
+`timings` (queue time, time to first token, total). `GET /health` reports
 how many requests are running and queued, cache use, and preemptions. There is no authentication, so it listens on localhost only
 by default.
 
@@ -217,5 +230,5 @@ kernel. That is a platform quirk, not an advantage of this engine. The fused row
 work around it (see `bench/baseline.py`).
 
 These are small-sample numbers from a laptop that was also driving a display.
-Stage 3 will replace them with proper load tests. Reproduce with
+The [benchmark report](BENCHMARKS.md) has the proper load tests. Reproduce with
 `python -m bench.baseline`; raw data is in `bench/results/`.

@@ -9,9 +9,14 @@ from engine.engine import DEFAULT_MODEL, Engine
 from engine.model import resolve_model
 
 
+def cool_down():
+    """A short pause. A laptop can idle above 70 C, so waiting for that could take forever."""
+    wait_until_cool(73, timeout=20)
+
+
 @pytest.fixture(autouse=True)
 def cool_gpu():
-    wait_until_cool()
+    cool_down()
 
 
 @pytest.fixture(scope="session")
@@ -46,7 +51,7 @@ def hf_reference():
                                  do_sample=False, eos_token_id=eos, pad_token_id=eos[1])
             out = out[0, len(ids):].tolist()
             results.append((ids, logits, out[:-1] if out[-1] in eos else out))
-            wait_until_cool()
+            cool_down()
         del model
         gc.collect()
         torch.cuda.empty_cache()
